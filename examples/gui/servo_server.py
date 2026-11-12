@@ -16,7 +16,8 @@ Commands (JSON datagrams to 127.0.0.1:5120); boxes are "blue", "green" or "yello
                                                    90 degrees per command, refused when it would hit the table. {"cmd": "drive", "home": true}: back to
                                                    the start pose (best effort: the simulated base turns poorly). Picking, stacking and the joint
                                                    tools work wherever the base stands: the boxes are converted to the base frame with its true pose.
-  {"cmd": "meet", "x": 0.48, "z": 1.0, "gap": 0.03, "variant": "forward"}   both hands to the mating plane (an arm that holds a box keeps it), unmeet to come back
+  {"cmd": "meet", "x": 0.55, "z": 1.0, "gap": 0.03, "variant": "forward"}   both hands to the mating plane (an arm that holds a box keeps it), unmeet to come back
+  {"cmd": "assemble", "female": "blue", "male": "yellow"}   the female part is in the left hand, the male part in the right one (RBY1_PARTS=1): meet, align by the cameras, insert
   {"cmd": "home"}                                  open the gripper and go back to the seed pose
   {"cmd": "gripper", "closeness": 0..1, "arm": "right" | "left"}
   {"cmd": "scene"}                                 reply only (see below): the boxes as the robot sees them, and its state
@@ -93,7 +94,7 @@ class Server:
                 self.reply({"type": cmd, **getattr(self.robot, cmd)()}, to)
             except Exception as exc:  # noqa: BLE001 - a failing query must not take the service down
                 self.reply({"type": "result", "ok": False, "text": f"scene: {exc}"}, to)
-        elif cmd in ("seed", "pick", "place", "place_on", "pick_place", "stack", "unstack", "joints", "drive", "drive_raw", "home", "gripper", "meet", "unmeet"):
+        elif cmd in ("seed", "pick", "place", "place_on", "pick_place", "stack", "unstack", "joints", "drive", "drive_raw", "home", "gripper", "meet", "unmeet", "assemble"):
             if self.task and cmd != "gripper":
                 self.log(f"busy with '{self.task}': {cmd} ignored (abort first)")
                 self.reply({"type": "result", "ok": False, "text": f"busy with '{self.task}'"}, to)
@@ -162,9 +163,11 @@ class Server:
         elif cmd == "drive":
             r.drive(forward=msg.get("forward", 0.0), turn_deg=msg.get("turn_deg", 0.0), home=msg.get("home", False))
         elif cmd == "meet":
-            r.meet(msg.get("x", 0.48), msg.get("z", 1.0), msg.get("gap", C.MEET_GRASP_BACK), msg.get("variant", "forward"), msg.get("seconds", 16.0))
+            r.meet(msg.get("x", 0.55), msg.get("z", 1.0), msg.get("gap", C.MEET_GRASP_BACK), msg.get("variant", "forward"), msg.get("seconds", 16.0))
         elif cmd == "unmeet":
             r.unmeet()
+        elif cmd == "assemble":
+            r.assemble(msg.get("female", "blue"), msg.get("male", "yellow"), msg.get("start_gap", 0.05), msg.get("step", 0.005))
         elif cmd == "home":
             r.home()
         elif cmd == "gripper":

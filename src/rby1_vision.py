@@ -14,6 +14,7 @@ ROS 2 topics (sim-time stamped, published at the render rate, so pass ``--render
 from __future__ import annotations
 
 import json
+import math
 import os
 import socket
 import time
@@ -45,7 +46,7 @@ WRIST_CAM = {side: (np.array([0.0, 0.08, -0.12]), np.array([0.0, -0.08, -0.28]),
 # Stereo rig on the head (opt-in, RBY1_HEAD_CAM=1: two more cameras to render; verified in the simulator 2026-11-12: FK-predicted landmark pixels within 1 px): the eyes in the frame of link_head_2, which looks along +x with y to the
 # left and z up. examples/assembly/head_camera.py repeats this mount: keep them equal.
 
-HEAD_CAM = os.environ.get("RBY1_HEAD_CAM", "0") == "1"
+HEAD_CAM = os.environ.get("RBY1_HEAD_CAM", "0") == "1" or os.environ.get("RBY1_PARTS", "0") == "1"      # the assembly looks with the head rig
 HEAD_MOUNT, HEAD_BASELINE = np.array([0.06, 0.0, 0.03]), 0.12
 
 FINGER_MASS = 0.02  # kg, for finger bodies whose USD sets no mass
@@ -58,6 +59,14 @@ TABLE_TOP = 0.72
 # A thin top without legs: a solid box down to the floor gets hit by the hand when it swings up from the hanging pose.
 TABLE_CENTER, TABLE_SIZE = (0.88, 0.0, TABLE_TOP - 0.02), (0.6, 0.8, 0.04)  # front edge x=0.58
 OBJECT_SIZE = (0.05, 0.05, 0.08)  # tall enough to be grasped above the table surface
+# Assembly parts instead of the blue and yellow boxes (opt-in, RBY1_PARTS=1): a female part (blue landmarks, left side of the table) and a male part (yellow, right side), the
+# interim cylinder-and-hole parts of examples/assembly/parts.py. Each is a rigid body standing upright on the table with its origin at the grasp centre, 3 cm behind the mating
+# face (the origin the box code uses for a box, 4 cm above the table), so the pick, set_box and the ground truth treat it like a box. Landmarks: spheres of 6 mm radius, the
+# layout of examples/assembly/assembly.py HELD_MODEL moved to that origin (examples/vservo/vision.py PART_MODEL repeats it: keep them equal).
+PARTS = os.environ.get("RBY1_PARTS", "0") == "1"
+LANDMARK_R = 0.006
+PART_LANDMARKS = [(0.0401, 0.0005, 0.0279), (0.0306, 0.0094, -0.0207), (0.0001, 0.0320, -0.0273), (-0.0300, -0.0112, -0.0209)]
+BODY_R, HOLE_R, PEG_R, N_WALLS = 0.0225, 0.010, 0.008, 16        # body radius, hole radius, peg radius (2 mm clearance), boxes around the hole
 FINGER_STIFFNESS = float(os.environ.get("RBY1_FINGER_STIFFNESS", "1000"))  # N/m of the driven finger (the asset has 100: a box held with the hand turned slid out of it); 0 = the asset's own
 OBJECT_MASS, OBJECT_FRICTION = 0.1, float(os.environ.get("RBY1_OBJECT_FRICTION", "1.5"))  # a dynamic rigid body the gripper can lift (friction: object and fingers)
 # The side landmarks sit 2.5 cm off the faces (1.3 cm clear of them): at 3.7 cm the stereo camera on the far side saw them half hidden
@@ -70,6 +79,8 @@ OBJECT_LANDMARKS = [(0.0, 0.0, 0.052), (0.037, 0.0, 0.0), (-0.02, 0.05, 0.0), (-
 BOXES = {"blue": {"rgb": (0.0, 0.0, 1.0), "body": (0.35, 0.5, 1.0), "xy": (0.62, -0.34)},
          "green": {"rgb": (0.0, 1.0, 0.0), "body": (0.45, 1.0, 0.45), "xy": (0.62, -0.22)},
          "yellow": {"rgb": (1.0, 1.0, 0.0), "body": (1.0, 0.95, 0.55), "xy": (0.62, -0.10)}}
+if PARTS:       # the assembly layout: the female part where the left arm reaches, the male part where the right arm reaches (the green box stays in between)
+    BOXES["blue"]["xy"], BOXES["yellow"]["xy"] = (0.62, 0.22), (0.62, -0.34)
 # The R/B/Y calibration target (HW7), off by default: its blue and yellow spheres have the colours of the blue and yellow boxes' landmarks, and the
 # wrist camera matched a sphere as a landmark of the box next to it (and later, from afar): the servo measured the box 4 cm off and missed the grasp.
 # Set RBY1_CALIB_TARGET=1 in the simulator's environment to build it for the calibration data collection (examples/calibration_data).
@@ -91,9 +102,9 @@ def _material(stage, path: str, rgb) -> UsdShade.Material:
     return mat
 
 
-def _sphere(stage, path: str, pos, rgb, mat) -> None:
+def _sphere(stage, path: str, pos, rgb, mat, radius: float = SPHERE_R) -> None:
     s = UsdGeom.Sphere.Define(stage, path)
-    s.GetRadiusAttr().Set(SPHERE_R)
+    s.GetRadiusAttr().Set(radius)
     UsdGeom.XformCommonAPI(s).SetTranslate(Gf.Vec3d(*pos))
     UsdShade.MaterialBindingAPI(s.GetPrim()).Bind(mat)
 
@@ -187,6 +198,33 @@ def add_gripper_colliders(stage) -> None:
           f"against {len(robot_bodies)} robot bodies")
 
 
+def _cylinder(stage, path: str, z: float, radius: float, height: float, rgb, friction) -> None:
+    c = UsdGeom.Cylinder.Define(stage, path)
+    c.GetAxisAttr().Set("Z")
+    c.GetRadiusAttr().Set(radius)
+    c.GetHeightAttr().Set(height)
+    UsdGeom.XformCommonAPI(c).SetTranslate(Gf.Vec3d(0, 0, z))
+    c.GetDisplayColorAttr().Set([Gf.Vec3f(*rgb)])
+    UsdPhysics.CollisionAPI.Apply(c.GetPrim())
+    UsdShade.MaterialBindingAPI.Apply(c.GetPrim()).Bind(friction, UsdShade.Tokens.weakerThanDescendants, "physics")
+
+
+def _part_shapes(stage, path: str, female: bool, rgb, friction) -> None:
+    """The colliders and visuals of one part below the rigid body at `path`; origin at the grasp centre, the mating face 3 cm above it, the base 4 cm below it."""
+    if female:       # solid below the hole (z -0.04 .. 0), a ring of boxes around the hole (z 0 .. 0.03): the hole is a polygon with the inradius HOLE_R
+        _cylinder(stage, f"{path}/base", -0.02, BODY_R, 0.04, rgb, friction)
+        t, w, rc = BODY_R - HOLE_R, 2 * BODY_R * math.tan(math.pi / N_WALLS), (HOLE_R + BODY_R) / 2
+        for k in range(N_WALLS):
+            a = 2 * math.pi * k / N_WALLS
+            wall = f"{path}/wall{k}"
+            _cuboid(stage, wall, (rc * math.cos(a), rc * math.sin(a), 0.015), (t, w, 0.03), rgb, static_collider=True)
+            UsdGeom.XformCommonAPI(stage.GetPrimAtPath(wall)).SetRotate(Gf.Vec3f(0.0, 0.0, math.degrees(a)), UsdGeom.XformCommonAPI.RotationOrderXYZ)
+            UsdShade.MaterialBindingAPI.Apply(stage.GetPrimAtPath(wall)).Bind(friction, UsdShade.Tokens.weakerThanDescendants, "physics")
+    else:            # a body up to the shoulder (z -0.04 .. 0.03) and the peg above it (z 0.03 .. 0.06)
+        _cylinder(stage, f"{path}/body", -0.005, BODY_R, 0.07, rgb, friction)
+        _cylinder(stage, f"{path}/peg", 0.045, PEG_R, 0.03, rgb, friction)
+
+
 def build_scene(stage) -> dict[str, str]:
     """Create cameras, landmarks, table and the boxes. Returns {topic name: camera prim path}."""
     red = _material(stage, "/World/Looks/red", (1, 0, 0))
@@ -223,13 +261,18 @@ def build_scene(stage) -> dict[str, str]:
         path = f"/World/Box_{name}"
         obj = UsdGeom.Xform.Define(stage, path)  # unscaled parent so the landmark spheres stay round
         UsdGeom.XformCommonAPI(obj).SetTranslate(Gf.Vec3d(*box["xy"], TABLE_TOP + OBJECT_SIZE[2] / 2))
-        _cuboid(stage, f"{path}/body", (0, 0, 0), OBJECT_SIZE, box["body"], static_collider=True)
+        part = PARTS and name in ("blue", "yellow")
+        if part:
+            _part_shapes(stage, path, name == "blue", box["body"], friction)
+        else:
+            _cuboid(stage, f"{path}/body", (0, 0, 0), OBJECT_SIZE, box["body"], static_collider=True)
         UsdPhysics.RigidBodyAPI.Apply(obj.GetPrim())
         UsdPhysics.MassAPI.Apply(obj.GetPrim()).CreateMassAttr(OBJECT_MASS)
-        UsdShade.MaterialBindingAPI.Apply(stage.GetPrimAtPath(f"{path}/body")).Bind(
-            friction, UsdShade.Tokens.weakerThanDescendants, "physics")
-        for i, p in enumerate(OBJECT_LANDMARKS, 1):
-            _sphere(stage, f"{path}/Q{i}", p, box["rgb"], mats[box["rgb"]])
+        if not part:
+            UsdShade.MaterialBindingAPI.Apply(stage.GetPrimAtPath(f"{path}/body")).Bind(
+                friction, UsdShade.Tokens.weakerThanDescendants, "physics")
+        for i, p in enumerate(PART_LANDMARKS if part else OBJECT_LANDMARKS, 1):
+            _sphere(stage, f"{path}/Q{i}", p, box["rgb"], mats[box["rgb"]], LANDMARK_R if part else SPHERE_R)
     for name, (p, rgb) in (TARGET_SPHERES.items() if CALIBRATION_TARGET else ()):
         _sphere(stage, f"/World/Target/{name}", p, rgb, mats[rgb])
     return cams

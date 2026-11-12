@@ -4,6 +4,7 @@ Camera model = the simulator's (src/rby1_vision.py): 640x480, focal 15 mm on a 2
 Poses are 4x4 T_world_camera with the ROS optical convention (x right, y down, z forward), as in rby1_gt.json.
 """
 import itertools
+import os
 
 import numpy as np
 
@@ -13,7 +14,12 @@ K = np.array([[FX, 0, W / 2], [0, FY, H / 2], [0, 0, 1.0]])
 
 # Landmarks of a box in the box frame (src/rby1_vision.py OBJECT_LANDMARKS); the box centre is the frame origin. Every box has
 # the same layout in its own colour (src/rby1_vision.py BOXES); red spheres are the hand and calibration target landmarks.
-OBJECT_MODEL = np.array([(0.0, 0.0, 0.052), (0.037, 0.0, 0.0), (-0.02, 0.05, 0.0), (-0.02, -0.05, 0.0)])
+BOX_MODEL = np.array([(0.0, 0.0, 0.052), (0.037, 0.0, 0.0), (-0.02, 0.05, 0.0), (-0.02, -0.05, 0.0)])
+# Assembly parts instead of the blue and yellow boxes (RBY1_PARTS=1, src/rby1_vision.py): the landmarks of examples/assembly/assembly.py HELD_MODEL (spheres of 6 mm radius,
+# in the frame of the part: origin at the mating face) moved to the grasp centre, 3 cm behind the face, which is the origin the pick servo and this module use for every box.
+PARTS = os.environ.get("RBY1_PARTS", "0") == "1"
+PART_MODEL = np.array([(0.0401, 0.0005, -0.0021), (0.0306, 0.0094, -0.0507), (0.0001, 0.0320, -0.0573), (-0.0300, -0.0112, -0.0509)]) + (0.0, 0.0, 0.03)
+OBJECT_MODEL = PART_MODEL if PARTS else BOX_MODEL
 BOX_COLORS = ("blue", "green", "yellow")
 LANDMARK_MAX_AREA = 900  # [px] a sphere seen by the stereo rig or the wrist camera is smaller than this: bigger blobs are scenery
 
@@ -126,11 +132,14 @@ def fit_rigid(model, obs):
     return R, t, float(np.sqrt(np.mean(np.sum((model @ R.T + t - obs) ** 2, axis=1))))
 
 
-def object_pose(points, model=OBJECT_MODEL, radius=0.12, max_rms=0.006, max_tilt_deg=8.0):
+def object_pose(points, model=None, radius=0.12, max_rms=0.006, max_tilt_deg=None):
     """Pose of the box from the triangulated red points. The landmark ids are unknown: take the cluster of >=3 points
     within `radius` of each other and try every assignment of them to the model landmarks. The layout is close to mirror
     symmetric, so with three visible landmarks two assignments fit equally well (1.4 mm rms, 3 cm apart); the box stands
-    upright on the table, which rejects the tilted one: fits whose z axis is more than `max_tilt_deg` off vertical are skipped."""
+    upright on the table, which rejects the tilted one: fits whose z axis is more than `max_tilt_deg` off vertical are skipped. The parts (PARTS) have a layout that
+    tells every assignment apart (a wrong one fits with >= 6 mm rms) and they are held at any angle: no tilt limit."""
+    model = OBJECT_MODEL if model is None else model
+    max_tilt_deg = (180.0 if PARTS else 8.0) if max_tilt_deg is None else max_tilt_deg
     best = None
     for k in (4, 3):
         for idx in itertools.combinations(range(len(points)), k):

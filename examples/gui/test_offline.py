@@ -15,6 +15,7 @@ import time
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "assembly"))
 
 import numpy as np  # noqa: E402
 from PyQt5 import QtCore, QtTest, QtWidgets  # noqa: E402
@@ -427,11 +428,14 @@ class FakeRobot:
         if traj.get("unit") == "bad":
             raise grasp_core.TaskError("the trajectory is not safe: test")
 
-    def meet(self, x=0.48, z=1.0, gap=0.03, variant="forward", seconds=12.0):
+    def meet(self, x=0.55, z=1.0, gap=0.03, variant="forward", seconds=12.0):
         self.calls.append(("meet", x, z, gap, variant))
 
     def unmeet(self):
         self.calls.append(("unmeet",))
+
+    def assemble(self, female="blue", male="yellow", start_gap=0.05, step=0.005, seconds=2.0):
+        self.calls.append(("assemble", female, male))
 
     def stack(self, order):
         self.calls.append(("stack", tuple(order)))
@@ -493,6 +497,9 @@ def test_server():
         srv.handle({"cmd": "unmeet"})
         time.sleep(0.4)
         assert ("meet", 0.45, 1.0, 0.03, "inward") in robot.calls and ("unmeet",) in robot.calls, robot.calls
+        srv.handle({"cmd": "assemble"})
+        time.sleep(0.3)
+        assert ("assemble", "blue", "yellow") in robot.calls, robot.calls
         beats = [m for m in recv_all(status_rx, 1.2) if m["type"] == "status"]
         assert beats and beats[-1]["state"] == "idle" and beats[-1]["seeded"] is True
     finally:
@@ -926,6 +933,54 @@ def test_meet():
         assert "holds a box" in str(exc), str(exc)
 
 
+def test_assemble():
+    """The vision loop of the assembly on a simulated pair of parts: the male part starts 3 cm and 1.5 degrees off in front of the hole (what the hands' grasp offsets leave
+    after meet), the cameras are 0.3 mm / 0.3 degrees noisy, the position loop carries out each move exactly. It must come into line, insert and end seated."""
+    import assembly as A
+    rng = np.random.default_rng(4)
+
+    def pose(R, t):
+        T = np.eye(4)
+        T[:3, :3], T[:3, 3] = R, t
+        return T
+
+    RF = np.column_stack([(0, 0, 1), (-1, 0, 0), (0, -1, 0)]).astype(float)          # the female face: opening towards -y, the key up
+    T_f = pose(RF, (0.55, 0.0, 1.0))
+    R_ee = np.column_stack([(0, 0, 1), (0, 1, 0), (-1, 0, 0)]).astype(float)         # the right hand at the meeting pose (examples/gui/scene_config.meet_targets)
+    T_m0 = A.apply(A.relative_pose(T_f, pose(np.column_stack([(0, 0, 1), (1, 0, 0), (0, 1, 0)]).astype(float), T_f[:3, 3] + RF[:, 2] * 0.07)),
+                   [0.03, 0.0, 0.0], np.array([0.0, np.radians(1.5), 0.0]))
+    T_m0 = T_f @ T_m0                                                                 # the male face in the base frame
+    T_ee = {"right": pose(R_ee, T_m0[:3, 3] + np.array([0.0, -0.03, 0.0]))}          # some hand pose; the male face is rigidly fixed to it
+    X = np.linalg.inv(T_ee["right"]) @ T_m0
+    r = object.__new__(grasp_core.GraspRobot)
+    r.events, r.stash, r.holding, r.held, r.held_side = [], {"left": "blue"}, True, "yellow", "right"
+    r.event, r.meeting, r.phase, r._depth, r.job = r.events.append, None, "idle", 0, contextlib.nullcontext
+    r.meet, r._refresh_holds, r._look_down = lambda **kw: None, lambda: None, lambda: None
+    r.robot = type("Robot", (), {"get_state": lambda s: type("S", (), {"position": np.zeros(24)})()})()
+    r.ee_pose = lambda side=None: T_ee["right"].copy()
+
+    def noisy(T):
+        N = np.eye(4)
+        N[:3, :3], N[:3, 3] = A.rodrigues(rng.normal(0, np.radians(0.3), 3)), rng.normal(0, 0.0003, 3)
+        return T @ N
+
+    r._part_frame = lambda color, frames=5: noisy(T_f) if color == "blue" else noisy(T_ee["right"] @ X)
+    r._ramp_ee = lambda side, T, seconds, torso=None: T_ee.__setitem__("right", T.copy())
+    r.assemble()
+    m = A.mating_error(A.relative_pose(T_f, T_ee["right"] @ X), "A", gap=0.0)
+    assert m.lateral < 0.0015 and abs(m.axial) < 0.002 and np.degrees(m.tilt) < 0.8, (m.lateral, m.axial, np.degrees(m.tilt))
+    assert any("inserted" in e for e in r.events) and sum("look" in e for e in r.events) >= 2, r.events
+    # parts that cannot be seen: refused, nothing moves
+    r2 = object.__new__(grasp_core.GraspRobot)
+    r2.events, r2.stash, r2.holding, r2.held, r2.held_side = [], {}, True, "yellow", "right"
+    r2.event, r2.meeting, r2.phase, r2._depth, r2.job = r2.events.append, None, "idle", 0, contextlib.nullcontext
+    try:
+        r2.assemble()
+        raise AssertionError("assemble with one part in the hands")
+    except grasp_core.TaskError as exc:
+        assert "left hand" in str(exc), str(exc)
+
+
 def test_unstack():
     """GraspRobot.unstack with a fake scene: top box first, onto its own start spot, bottom box stays; a clear table is refused."""
     r = object.__new__(grasp_core.GraspRobot)
@@ -1024,7 +1079,7 @@ def test_rbyctl():
 
 
 if __name__ == "__main__":
-    tests = [test_config, test_boxes, test_helpers, test_align, test_verify_and_stack, test_map, test_window, test_say, test_base_motion, test_drive, test_base_frame, test_arms, test_meet, test_unstack, test_server, test_rbyctl]
+    tests = [test_config, test_boxes, test_helpers, test_align, test_verify_and_stack, test_map, test_window, test_say, test_base_motion, test_drive, test_base_frame, test_arms, test_meet, test_assemble, test_unstack, test_server, test_rbyctl]
     for t in tests:
         t()
         print(f"ok  {t.__name__}")

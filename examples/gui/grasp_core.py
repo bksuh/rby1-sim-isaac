@@ -23,6 +23,7 @@ sys.path.insert(0, "/opt/rby1-sim-isaac/app")  # sim_gripper_bridge
 sys.path.insert(0, "/tmp")                      # vision.py, servo.py, scene_config.py, gripper_example.py, kinematics.py, safety.py (docker cp'd here)
 import base_motion as B  # noqa: E402
 import scene_config as C  # noqa: E402
+import assembly as A  # noqa: E402   (examples/assembly: the relative pose of two parts and the move that mates them)
 
 TOOL = 0.12          # fingertips lie this far beyond the ee frame along the tool axis (-z_ee)
 RATE = 20.0          # streaming loop [Hz]
@@ -48,6 +49,7 @@ R_FRONT = np.column_stack([[0, -1, 0], [0, 0, 1], [-1, 0, 0]]).astype(float)  # 
 TORSO = np.array([0.0, 1.0, -2.0, 1.0, 0.0, 0.0])
 READY = np.array([0.0, 0.0, 0.0, -1.8, 0.0, 0.3, -1.57])      # the left arm takes the same values (checked with forward kinematics: same hand orientation,
 PARK = np.zeros(7)                                                # camera on the back of the hand); the arm that is not working hangs at its side
+PART_FACE = 0.03        # [m] from the grasp centre (the origin of a part for the pick) to its mating face, along the part's z axis
 HOLDING_CLOSENESS = (0.2, 0.85)  # gripper closeness range of a closed hand with the 5 cm box between the fingers (about 0.5)
 
 
@@ -112,6 +114,20 @@ class Perception:
         """{colour: {"R", "t", "n", "rms"}} of the boxes in the latest message (empty when it is older than max_age seconds)."""
         d = self.data
         return dict(d.get("boxes", {})) if d and time.time() - self.t < max_age else {}
+
+    def wait_part(self, color, count=5, timeout=4.0, abort=None):
+        """`count` fresh poses ({"R", "t", "n"}, base frame) of the part from the head rig's stereo pair, at least 3 landmarks each (fewer when it times out)."""
+        n0, t0, out = self.n, time.time(), []
+        while len(out) < count and time.time() - t0 < timeout:
+            if abort is not None and abort.is_set():
+                raise Aborted("aborted")
+            if self.n != n0:
+                n0 = self.n
+                b = (self.data or {}).get("head_boxes", {}).get(color)
+                if b and b.get("n", 0) >= 3:
+                    out.append(b)
+            time.sleep(0.02)
+        return out
 
     def wait_box(self, color, count=6, timeout=8.0, abort=None):
         """`count` fresh messages that contain a pose of the `color` box from at least 3 landmarks."""
@@ -266,14 +282,22 @@ class GraspRobot:
 
     def _stream_to(self, tip_xyz):
         """Replace the whole-body Cartesian target; the robot tracks it continuously (reached within 0.3 s, held for 1 s)."""
-        rby = self.rby
         T = np.eye(4)
         T[:3, :3] = R_FRONT
         T[:3, 3] = np.asarray(tip_xyz) - TOOL * np.array([1.0, 0.0, 0.0])
+        self._stream_ee(self.side, T)
+
+    def _stream_ee(self, side, T, torso=None):
+        """Whole-body Cartesian target (4x4 in the base frame) for the ee frame of `side`; the other arm stays at its joint values (self.hold), and the torso too when
+        `torso` (6 joint values) is given."""
+        rby = self.rby
         cart = (rby.CartesianCommandBuilder().set_command_header(rby.CommandHeaderBuilder().set_control_hold_time(1.0))
-                .set_minimum_time(0.3).add_target("base", f"ee_{self.side}", T, 0.3, 1.0, 1.0))
-        for joint, q in self.hold["left" if self.side == "right" else "right"].items():      # the other arm stays where it is
+                .set_minimum_time(0.3).add_target("base", f"ee_{side}", T, 0.3, 1.0, 1.0))
+        for joint, q in self.hold["left" if side == "right" else "right"].items():      # the other arm stays where it is
             cart.add_joint_position_target(joint, float(q))
+        if torso is not None:
+            for i, q in enumerate(torso):
+                cart.add_joint_position_target(f"torso_{i}", float(q))
         self._send_stream(rby.RobotCommandBuilder().set_command(rby.ComponentBasedCommandBuilder().set_body_command(
             rby.BodyCommandBuilder().set_command(cart)).set_mobility_command(self._mobility_hold())))
 
@@ -369,7 +393,7 @@ class GraspRobot:
     def _run(self, name, fn, *args, **kw):
         """Run a task body: clears the abort flag (outermost call only), recovers after a fault or an abort, leaves the robot ready for
         the next task. Tasks nest (stack = pick + place_on, pick = seed first)."""
-        if self.meeting and name not in ("meet", "unmeet", "joints"):
+        if self.meeting and name not in ("meet", "unmeet", "joints", "assemble"):
             raise TaskError("the hands are at the meeting pose: unmeet first")
         with self.job():
             outer, self.phase = self.phase, name
@@ -562,7 +586,7 @@ class GraspRobot:
             setter(rby.ArmCommandBuilder().set_command(rby.JointPositionCommandBuilder().set_minimum_time(seconds).set_position(np.asarray(q_to[side], float))))
         self._joint_move(body, name)
 
-    def meet(self, x=0.48, z=1.0, gap=C.MEET_GRASP_BACK, variant="forward", seconds=16.0):
+    def meet(self, x=0.55, z=1.0, gap=C.MEET_GRASP_BACK, variant="forward", seconds=16.0):
         """Both hands to the mating plane in front of the chest (scene_config.meet_targets), whatever they hold. Both arms are made ready first (an arm that holds a
         box stays as it is, so pick the two parts first). The joint values come from inverse kinematics started at the joints the arms have now (arm_ik.py) and the
         arms go there in one straight joint-space move: the whole-body Cartesian IK of the robot turned the right wrist the long way round and the box fell. Come back with unmeet."""
@@ -596,6 +620,102 @@ class GraspRobot:
             self.cmd_tip = self.tip()
         self._run("meet", body)
 
+    # ---- assembly: align the male part to the female part by what the cameras see, then insert ---------------------------------------------
+    ASM_TOL = (0.0005, np.radians(0.5), 0.001)    # lateral [m], tilt [rad], axial [m]: aligned when the measured error is inside
+    ASM_GAIN = 0.8
+
+    def _part_frame(self, color, frames=5):
+        """4x4 pose of the part of that colour at its MATING FACE (base frame), from `frames` camera frames averaged (the rotation by the nearest rotation matrix)."""
+        est = self.perception.wait_part(color, frames, abort=self.abort_flag)          # the head rig: 0.45 m from the parts
+        if not est:
+            self.event(f"the head rig does not see the {color} part: using the fixed stereo rig")
+            est = [m["boxes"][color] for m in self.perception.wait_box(color, frames, abort=self.abort_flag)]
+        if not est:
+            raise TaskError(f"no pose of the {color} part from the stereo rigs (3 landmarks visible?)")
+        U, _, Vt = np.linalg.svd(np.mean([m["R"] for m in est], axis=0))
+        R = U @ np.diag([1.0, 1.0, np.linalg.det(U @ Vt)]) @ Vt
+        T = np.eye(4)
+        T[:3, :3] = R
+        T[:3, 3] = np.mean([m["t"] for m in est], axis=0) + R @ np.array([0.0, 0.0, PART_FACE])
+        return T
+
+    def _look_down(self, pitch=0.5):
+        """Head pitched down so that the head rig sees the hands' meeting point (the parts, 0.45 m ahead of it)."""
+        rby = self.rby
+        self._joint_move(None, "head", head_builder=rby.HeadCommandBuilder().set_command(
+            rby.JointPositionCommandBuilder().set_minimum_time(2.0).set_position(np.array([0.0, pitch]))))
+
+    def _ramp_ee(self, side, T1, seconds, torso=None):
+        """The ee frame of `side` to T1 on a smooth ramp (position by line, rotation by its axis-angle), then held for a moment."""
+        T0 = self.ee_pose(side)
+        r = A._rotvec(T1[:3, :3] @ T0[:3, :3].T)
+        t0 = time.time()
+        while True:
+            t_loop = time.time()
+            self._check()
+            a = smoothstep((t_loop - t0) / seconds)
+            T = np.eye(4)
+            T[:3, :3] = A.rodrigues(a * r) @ T0[:3, :3]
+            T[:3, 3] = T0[:3, 3] + a * (T1[:3, 3] - T0[:3, 3])
+            self._stream_ee(side, T, torso)
+            if t_loop - t0 >= seconds + 0.8:
+                break
+            self._tick(t_loop)
+
+    def assemble(self, female="blue", male="yellow", start_gap=0.05, step=0.005, seconds=2.0, x=0.55):
+        """The female part is in the left hand, the male part in the right hand (pick them first). Both hands go to the mating plane (meet), then the right hand moves
+        the male part until the cameras measure it aligned in front of the hole (the relative pose of the two parts, assembly.mating_error), and pushes it in `step` by `step`,
+        measuring again and correcting lateral error and tilt at every step: the position loop only carries out what the vision loop asks for."""
+        def body():
+            holds = dict(self.stash)
+            if self.holding:
+                holds[self.held_side] = self.held
+            if holds.get("left") != female or holds.get("right") != male:
+                raise TaskError(f"the {female} part must be in the left hand and the {male} part in the right hand (hands hold: {holds or 'nothing'})")
+            self.meet(x=x, gap=start_gap + 0.02)             # 2 cm further than the first alignment: the hands' grasp offsets are centimetres. x 0.55: at 0.42 the right arm cannot
+            #                                                  reach the outer gap, at 0.48 a joint sits at its limit (offline IK, examples/assembly)
+            self._look_down()
+            self._refresh_holds()
+            pos = np.array(self.robot.get_state().position)
+            torso = pos[2:8].copy()                          # the torso stays: it would move the left hand, and the female part with it
+            tol_lat, tol_tilt, tol_ax = self.ASM_TOL
+
+            def look(gap):
+                T_f, T_m = self._part_frame(female), self._part_frame(male)
+                m = A.mating_error(A.relative_pose(T_f, T_m), "A", gap=gap)
+                return T_f, T_m, m
+
+            def correct(T_f, T_m, m, gain, axial=True):
+                dt, dr = A.to_base(T_f, m.dt if axial else m.dt * np.array([1.0, 1.0, 0.0]), m.dr)
+                Rc = A.rodrigues(gain * dr)
+                T = self.ee_pose("right")
+                T_new = np.eye(4)
+                T_new[:3, :3] = Rc @ T[:3, :3]
+                T_new[:3, 3] = T_m[:3, 3] + Rc @ (T[:3, 3] - T_m[:3, 3]) + gain * dt      # turn about the male face, then shift
+                self._ramp_ee("right", T_new, seconds, torso)
+
+            self.event(f"align the {male} part in front of the {female} part ({start_gap * 1000:.0f} mm from the face)")
+            for it in range(1, 16):
+                T_f, T_m, m = look(start_gap)
+                self.event(f"  look {it}: lateral {m.lateral * 1000:.1f} mm, axial {m.axial * 1000:+.1f} mm, tilt {np.degrees(m.tilt):.2f} deg")
+                if m.lateral <= tol_lat and m.tilt <= tol_tilt and abs(m.axial) <= tol_ax:
+                    break
+                correct(T_f, T_m, m, self.ASM_GAIN)
+            else:
+                raise TaskError("the parts did not come into line (the measured error stays above the tolerance)")
+            gap = start_gap
+            self.event("insert")
+            while gap > 1e-6:
+                gap = max(0.0, gap - step)                   # the target moves `step` in; the error is measured against it: lateral, tilt and the depth to go
+                T_f, T_m, m = look(gap)
+                self.event(f"  to gap {gap * 1000:.0f} mm: lateral {m.lateral * 1000:.1f} mm, axial {m.axial * 1000:+.1f} mm, tilt {np.degrees(m.tilt):.2f} deg")
+                correct(T_f, T_m, m, 1.0)
+            T_f, T_m, m = look(0.0)
+            self.event(f"inserted: depth error {m.axial * 1000:+.1f} mm, lateral {m.lateral * 1000:.1f} mm, tilt {np.degrees(m.tilt):.2f} deg")
+            if abs(m.axial) > 0.004 or m.lateral > 0.003:
+                raise TaskError(f"not seated: depth error {m.axial * 1000:+.1f} mm, lateral {m.lateral * 1000:.1f} mm")
+        self._run("assemble", body)
+
     def unmeet(self, seconds=16.0):
         """Both arms back to the joint values they had before the first meet."""
         def body():
@@ -604,10 +724,14 @@ class GraspRobot:
             self.event("both hands back from the meeting pose")
             self._joint_pair(self.meeting, seconds, "unmeet")
             self.meeting = None
-            pos = np.array(self.robot.get_state().position)           # the arms are not where the holds of the last task say
-            self.hold = {s: dict(zip([f"{s}_arm_{i}" for i in range(7)], pos[8:15] if s == "right" else pos[15:22])) for s in C.ARMS}
+            self._refresh_holds()
             self.cmd_tip = self.tip()
         self._run("unmeet", body)
+
+    def _refresh_holds(self):
+        """The arms are not where the joint holds of the last task say: hold them where they are now."""
+        pos = np.array(self.robot.get_state().position)
+        self.hold = {s: dict(zip([f"{s}_arm_{i}" for i in range(7)], pos[8:15] if s == "right" else pos[15:22])) for s in C.ARMS}
 
     def _place_at(self, x, y, top, base=None):
         """Carry the held box over (x, y) (rise first, so it clears boxes on the way), lower it onto a surface of height `top`, let go,

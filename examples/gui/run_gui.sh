@@ -76,8 +76,10 @@ echo "simulator ready"
 
 say "2/4 perception node (ROS 2 container)"
 for f in vision.py perception_node.py; do docker cp "${HERE}/../vservo/${f}" "${ROS}:/tmp/${f}"; done
+for f in head_camera.py; do docker cp "${HERE}/../assembly/${f}" "${ROS}:/tmp/${f}"; done
+for f in kinematics.py rby1_kinematics.json; do docker cp "${HERE}/../agent/${f}" "${ROS}:/tmp/${f}"; done      # the head rig: camera poses from the joint states
 docker cp "${HOME}/docker/isaac-sim/data/rby1_gt.json" "${ROS}:/tmp/calib.json"   # stereo extrinsics, rewritten at every simulator start
-docker exec -d "${ROS}" bash -c "source /opt/ros/jazzy/setup.bash; export FASTDDS_BUILTIN_TRANSPORTS=UDPv4; cd /tmp; python3 perception_node.py > /tmp/perception.log 2>&1"
+docker exec -d -e RBY1_PARTS="${RBY1_PARTS:-0}" "${ROS}" bash -c "source /opt/ros/jazzy/setup.bash; export FASTDDS_BUILTIN_TRANSPORTS=UDPv4; cd /tmp; python3 perception_node.py > /tmp/perception.log 2>&1"
 for ((i = 0; i < 30; i++)); do
     docker exec "${ROS}" grep -q "perception running" /tmp/perception.log 2>/dev/null && break
     sleep 1
@@ -88,9 +90,10 @@ echo "perception running"
 say "3/4 executor service (simulator container)"
 for f in vision.py servo.py; do docker cp "${HERE}/../vservo/${f}" "${SIM}:/tmp/${f}"; done
 for f in scene_config.py base_motion.py grasp_core.py servo_server.py; do docker cp "${HERE}/${f}" "${SIM}:/tmp/${f}"; done
+docker cp "${HERE}/../assembly/assembly.py" "${SIM}:/tmp/assembly.py"     # the relative pose of two parts (the assemble task)
 for f in kinematics.py arm_ik.py safety.py rby1_kinematics.json; do docker cp "${HERE}/../agent/${f}" "${SIM}:/tmp/${f}"; done   # the joint-trajectory check
 docker cp "${REPO}/examples/gripper_example.py" "${SIM}:/tmp/gripper_example.py"
-docker exec -d "${SIM}" bash -c "/isaac-sim/python.sh /tmp/servo_server.py > /tmp/server.log 2>&1"
+docker exec -d -e RBY1_PARTS="${RBY1_PARTS:-0}" "${SIM}" bash -c "/isaac-sim/python.sh /tmp/servo_server.py > /tmp/server.log 2>&1"
 for ((i = 0; i < 60; i++)); do
     docker exec "${SIM}" grep -q "executor ready" /tmp/server.log 2>/dev/null && break
     sleep 1

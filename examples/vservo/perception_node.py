@@ -27,9 +27,14 @@ import cv2
 import numpy as np
 import rclpy
 from rclpy.node import Node
-from sensor_msgs.msg import Image
+from sensor_msgs.msg import Image, JointState
 
 import vision as V
+
+try:
+    import head_camera as H     # the head stereo rig (examples/assembly/head_camera.py): camera poses from the joint states (kinematics.py next to it)
+except ImportError:
+    H = None
 
 parser = argparse.ArgumentParser()
 parser.add_argument("--calib", default="/tmp/calib.json")
@@ -51,7 +56,9 @@ def to_array(m):
     return np.frombuffer(bytes(m.data), np.uint8).reshape(m.height, m.width, -1)[:, :, :3]
 
 
-for cam in ("stereo_left", "stereo_right", "wrist_right", "wrist_left"):
+joints = {}
+node.create_subscription(JointState, "/rby1/joint_states", lambda m: joints.update(zip(m.name, m.position)), 2)
+for cam in ("stereo_left", "stereo_right", "wrist_right", "wrist_left", "head_left", "head_right"):
     node.create_subscription(Image, f"/rby1/{cam}/image_raw",
                              lambda m, cam=cam: latest.__setitem__(cam, (m.header.stamp.sec + m.header.stamp.nanosec * 1e-9, to_array(m), m.header.stamp)), 2)
 
@@ -165,7 +172,12 @@ def tick():
     pub["wrist_right"].publish(to_msg(wrist_img, stamp_msg))
     pub["stereo_right"].publish(to_msg(stereo_img, stamp_msg))
     record(wrist_img, stereo_img)
-    sock.sendto(json.dumps({"stamp": stamp, "boxes": boxes, "wrist": wrist,
+    head_boxes = {}      # the boxes / parts seen by the head rig, in the BASE frame (its camera poses come from the joint states, not from the ground truth)
+    if H is not None and all(k in latest for k in ("head_left", "head_right")) and "head_1" in joints:
+        T_hl, T_hr = H.stereo_poses(joints)
+        head_boxes = {c: {"R": R.tolist(), "t": t.tolist(), "rms": rms, "n": n}
+                      for c, (R, t, rms, n) in V.box_poses(latest["head_left"][1], latest["head_right"][1], T_hl, T_hr).items()}
+    sock.sendto(json.dumps({"stamp": stamp, "boxes": boxes, "head_boxes": head_boxes, "wrist": wrist,
                             "wrist_left": {c: [list(b) for b in bl] for c, bl in left_blobs.items()}}).encode(), ("127.0.0.1", 5102))
 
 
