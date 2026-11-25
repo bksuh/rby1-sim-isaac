@@ -8,6 +8,9 @@ import kin
 from rig import HOME
 
 KI = 0.12
+FINGERS = {"right": ("gripper_finger_r1", "gripper_finger_r2"), "left": ("gripper_finger_l1", "gripper_finger_l2")}
+FINGER_OPEN, FINGER_CLOSED = 0.05, 0.0          # each finger travels 0..50 mm (URDF: r1/l1 in [-0.05, 0] along -x, r2/l2 in [0, 0.05] along +x): about 100 mm between them when open
+PAD = 0.105                                      # [m] from the ee origin to the middle of the finger pads along the tool axis (-z of the ee frame): an estimate, to be checked
 R_DOWN = np.array([[0, -1, 0], [1, 0, 0], [0, 0, 1]], float)      # tool (-z of the ee frame) pointing down, fingers closing along the base y axis
 R_SIDE = {"right": R_DOWN, "left": R_DOWN @ np.diag([-1.0, -1.0, 1.0])}       # the mirrored left arm reaches the same grasp turned 180 degrees about the tool axis
 SQ = 0.85
@@ -61,6 +64,20 @@ class Robot:
             for n in names:
                 integ[n] += KI * (goal[n] - qe[n])
             yield {n: goal[n] + integ[n] + self.off.get(n, 0.0) for n in names}
+
+    def grip(self, side, opening, steps=25):
+        """Fingers of `side` to `opening` (0 closed .. 0.05 per finger, in metres); closing onto a part leaves them pressing (the drive caps the force at 28 N)."""
+        a, b = FINGERS[side]
+        for _ in range(steps):
+            yield {a: -opening, b: opening}
+
+    def reach(self, side, T, steps=None, settle=20, w_rot=1.0):
+        """The ee frame of `side` to the 4x4 pose T (IK from the current estimated joints, then a joint move). Returns False (StopIteration value) when IK fails."""
+        sol = ik.solve(side, T, self.q_est(), w_rot=w_rot)
+        if sol is None:
+            return False
+        yield from self.move(sol, steps=steps, settle=settle)
+        return True
 
     def wait(self, n):
         for _ in range(n):
