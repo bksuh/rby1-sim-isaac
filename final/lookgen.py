@@ -43,16 +43,9 @@ def run(bench, job):
         q = {**RB.WORK, **(meet["second_look"]["q"] if kind == "peg" else meet["q"])}
         width = grasp.SPEC[kind]["width"]
         f1, f2 = RB.FINGERS[holder]
-        q[f1], q[f2] = -width / 2, width / 2
         for n in [f"{s_}_arm_{j}" for s_ in ("right", "left") for j in range(7)]:      # the arms never sit exactly at the look pose
             q[n] += rng.normal() * arm_noise
-        full = np.array([q.get(n, bench.home[k]) for k, n in enumerate(names)], np.float32)[None]
-        bench.arm.set_joint_positions(full)
-        bench.arm.set_joint_position_targets(full)
-        bench.arm.set_joint_velocities(np.zeros_like(full))
-        bench.advance(4)
-        q_true = dict(zip(names, [float(v) for v in bench.arm.get_joint_positions()[0]]))
-        T_ee = kin.CHAINS[holder].pose(q_true)
+        T_ee = kin.CHAINS[holder].pose(q)
         # the part as a back grasp holds it: z along the tool (-z of the ee), y along the closing axis (ee x), pads `depth` in from its back
         tool = -T_ee[:3, 2]
         R = np.column_stack([np.cross(T_ee[:3, 0], tool), T_ee[:3, 0], tool])
@@ -61,9 +54,24 @@ def run(bench, job):
         pads = T_ee[:3, 3] + tool * RB.PAD
         T_nom = np.eye(4)
         T_nom[:3, :3], T_nom[:3, 3] = R, pads - R[:, 2] * grasp.SPEC[kind]["depth"]
+        # jitter as real grasps go wrong: off-centre between the fingers (the closing axis, ee x) and turned about the finger axis most
+        ex = T_ee[:3, 0]
+        rv = rng.normal(size=3) / np.sqrt(3) * np.radians(jit_deg * 0.6) + ex * rng.uniform(-1, 1) * np.radians(jit_deg * 1.25)
         T_part = np.eye(4)
-        T_part[:3, :3] = Rotation.from_rotvec(rng.normal(size=3) / np.sqrt(3) * np.radians(jit_deg)).as_matrix() @ R
-        T_part[:3, 3] = T_nom[:3, 3] + rng.uniform(-jit_m, jit_m, 3)
+        T_part[:3, :3] = Rotation.from_rotvec(rv).as_matrix() @ R
+        off = rng.uniform(-jit_m * 0.6, jit_m * 0.6, 3)
+        off += ex * (rng.uniform(-jit_m * 1.2, jit_m * 1.2) - off @ ex)
+        T_part[:3, 3] = T_nom[:3, 3] + off
+        # each finger touches its side of the part (finger 1 on +x of the ee, finger 2 on -x; inner faces at -q1 and -q2 along ee x)
+        c = (T_part[:3, 3] - T_ee[:3, 3]) @ ex
+        q[f1] = float(np.clip(-(c + width / 2), -0.05, 0.0))
+        q[f2] = float(np.clip(width / 2 - c, 0.0, 0.05))
+        full = np.array([q.get(n, bench.home[k]) for k, n in enumerate(names)], np.float32)[None]
+        bench.arm.set_joint_positions(full)
+        bench.arm.set_joint_position_targets(full)
+        bench.arm.set_joint_velocities(np.zeros_like(full))
+        bench.advance(4)
+        q_true = dict(zip(names, [float(v) for v in bench.arm.get_joint_positions()[0]]))
         name = f"{shape}_{kind}"
         if name not in views:
             views[name] = RigidPrim("/World/Parts/" + name)
