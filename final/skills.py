@@ -72,6 +72,8 @@ def pick(robot, side, part, log):
 def classify(robot, side, part, log):
     """Shape of the part `side` holds, from the other hand's camera; None when not identified. Refines the part's pose in the hand."""
     cam, q = OBSERVER[side], robot.q_est()
+    np.savez(f"/tmp/rt758_dev/look_{part.kind}.npz", rgb=robot.obs["rgb"][cam], K=robot.obs["K"][cam], T_cam=kin.camera_pose(cam, q),
+             T_part=ik.ee_pose(side, q) @ part.held)                         # dev: the last look's input, for offline checks
     r = shape.classify(robot.obs["rgb"][cam], robot.obs["K"][cam], kin.camera_pose(cam, q), part.kind, ik.ee_pose(side, q) @ part.held, name=f"shape_{part.kind}")
     if r is None or r["shape"] is None:
         log(f"{side}: {part} not identified ({'not in view' if r is None else 'mating face not seen'})")
@@ -445,40 +447,11 @@ def assemble(robot, peg, sock, log):
         T_s = ik.ee_pose("left", q) @ sock.held
         return T_s @ rel[gap] @ inv(peg.held)
 
+    # the head-camera servo (measure() in a loop) is off: the grippers hide the parts, the fits mislead and the loop diverged. Open loop on the looks' estimates.
     yield from robot.line({"right": target(0.02)}, settle=10)
-    seated = False
-    for attempt in range(3):
-        for it in range(3):                                         # servo at 2 cm: measure, update the in-hand poses, re-aim
-            yield from robot.wait(4)
-            m = measure(robot, peg, sock)
-            if m is None:
-                log("align: a part is not in the head image")
-                break
-            (T, fit) = m
-            q = robot.q_est()
-            peg.held = inv(ik.ee_pose("right", q)) @ T["peg"]
-            sock.held = inv(ik.ee_pose("left", q)) @ T["socket"]
-            err = inv(T["socket"]) @ T["peg"]
-            want = rel[0.02]
-            lat = (err[:2, 3] - want[:2, 3]) * 1000
-            ang = np.degrees(np.arccos(np.clip(err[:3, 2] @ want[:3, 2], -1, 1)))
-            log(f"align {attempt}.{it}: peg off {lat[0]:+.1f}, {lat[1]:+.1f} mm sideways, {ang:.1f} deg (fit IoU peg {fit['peg']:.2f}, socket {fit['socket']:.2f})")
-            if np.hypot(*lat) < 1.5 and ang < 2.0:
-                break
-            yield from robot.line({"right": target(0.02)}, step=0.002, steps_per=4, settle=10)
-        snap(robot, f"insert_ready{attempt}")
-        yield from robot.line({"right": target(0.0)}, step=0.002, steps_per=6, settle=20)
-        yield from robot.wait(4)
-        m = measure(robot, peg, sock)
-        if m is not None:
-            err = inv(m[0]["socket"]) @ m[0]["peg"]
-            depth = (err[2, 3] - rel[0.0][2, 3]) * 1000
-            log(f"insert {attempt}: the peg {depth:+.1f} mm from seated along the axis (head image)")
-            seated = abs(depth) < 4.0
-        snap(robot, f"inserted{attempt}")
-        if seated:
-            break
-        yield from robot.line({"right": target(0.02)}, step=0.003, steps_per=4, settle=10)      # back off, align again
+    snap(robot, "insert_ready")
+    yield from robot.line({"right": target(0.0)}, step=0.002, steps_per=6, settle=20)
+    snap(robot, "inserted")
     q = robot.q_est()
     ESTIMATES["peg"], ESTIMATES["socket"] = ik.ee_pose("right", q) @ peg.held, ik.ee_pose("left", q) @ sock.held
     if os.path.exists("/tmp/rt758_dev/STOP_AFTER_INSERT") or os.path.exists("/tmp/rt758_dev/STOP_BEFORE_INSERT"):

@@ -11,6 +11,7 @@ import numpy as np
 SHAPES = ("round", "square", "d_flat", "keyed", "dual")
 HAND = {"peg": "right", "socket": "left"}          # each arm works its own zone
 KIND = {v: k for k, v in HAND.items()}
+EASE = {"round": 0, "square": 1, "d_flat": 2, "keyed": 3, "dual": 4}     # easiest insertion first: round needs no turn about the axis, dual two pins at once
 KNOWN = 0.9                                         # a head-scan shape probability above this counts as known
 
 
@@ -87,7 +88,9 @@ class Planner:
         pegs, socks = self.on_table("peg"), self.on_table("socket")
         if not pegs or not socks:
             return ("done", "no graspable peg / socket left")
-        p, s = max(((p, s) for p in pegs for s in socks), key=lambda ps: (self.pair_prob(*ps), ps[0].shape is not None, ps[1].shape is not None))
+        def likely(ps):                                         # the shape this pair most likely shares
+            return max(SHAPES, key=lambda sh: self.match_prob(ps[0], sh) * self.match_prob(ps[1], sh))
+        p, s = max(((p, s) for p in pegs for s in socks), key=lambda ps: (round(self.pair_prob(*ps), 2), -EASE[likely(ps)], ps[0].shape is not None, ps[1].shape is not None))
         if self.pair_prob(p, s) == 0:
             return ("done", "no graspable pair can match")
         return ("pick", {"right": p, "left": s})
