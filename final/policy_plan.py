@@ -127,6 +127,11 @@ def report(truth, out):
         err = {n: np.degrees(RESULT["off"].get(n, 0.0) - bias[n]) for n in kin.ROTARY}
         lines.append("OFFSET ERROR deg: " + " ".join(f"{n.replace('_arm_', 'A').replace('torso_', 'T').replace('head_', 'H')}:{e:+.2f}" for n, e in err.items()))
         lines.append("TRUE OFFSET deg:  " + " ".join(f"{n.replace('_arm_', 'A').replace('torso_', 'T').replace('head_', 'H')}:{np.degrees(bias[n]):+.2f}" for n in kin.ROTARY))
+    if skills.LOOKS and os.path.exists("/tmp/rt758_dev/STOP_AFTER_LOOK"):     # dev: picture of each method's estimate against the truth on the look image
+        import error_picture
+        import ik as ik_
+        q_now = {n: v - RESULT["off"].get(n, 0.0) for n, v in RESULT["q_enc"].items()}
+        lines.append(error_picture.draw(skills.LOOKS, truth, out, ee_now={s: ik_.ee_pose(s, q_now) for s in ("left", "right")}))
     ESTS = {}
     for kind, T in skills.ESTIMATES.items():                                  # estimate vs truth at the end (with STOP_AFTER_INSERT: right after seating)
         name = min((n for n in truth["parts"] if n.endswith(kind)), key=lambda n: np.linalg.norm(np.array(truth["parts"][n]["pos"]) - T[:3, 3]))
