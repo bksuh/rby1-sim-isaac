@@ -112,10 +112,13 @@ def train(ds, out, epochs=30, batch=256):
     ct, cv_ = torch.as_tensor(cls[~val]), torch.as_tensor(cls[val])
     at, av = torch.as_tensor(axis[~val]), torch.as_tensor(axis[val])
     print(f"train {len(ct)} crops, val {len(cv_)} crops")
+    from tqdm import tqdm
+    hist = []
     for ep in range(epochs):
         net.train()
         perm = torch.randperm(len(ct))
-        for i in range(0, len(perm), batch):
+        bar = tqdm(range(0, len(perm), batch), desc=f"epoch {ep + 1}/{epochs}", unit="batch", leave=False)
+        for i in bar:
             j = perm[i:i + batch]
             x = Xt[j].to(dev)
             x = x * (1 + 0.1 * (torch.rand(len(j), 1, 1, 1, device=dev) - 0.5)) + 0.1 * (torch.rand(len(j), 3, 1, 1, device=dev) - 0.5)     # brightness / colour jitter
@@ -130,7 +133,10 @@ def train(ds, out, epochs=30, batch=256):
             loss.backward()
             opt.step()
             sched.step()
+            bar.set_postfix(loss=f"{loss.item():.3f}")
         acc, ang, face_ok = evaluate(net, Xv, cv_, av, dev)
+        hist.append((loss.item(), acc, float(np.median(ang)), float(np.mean(ang < 37))))
+        curves(hist, epochs)
         print(f"epoch {ep + 1}: loss {loss.item():.3f}  val class acc {acc:.3f}  axis error median {np.median(ang):.1f} deg, within 37 deg {np.mean(ang < 37):.3f}", flush=True)
     net.eval()
     with torch.no_grad():
@@ -142,6 +148,33 @@ def train(ds, out, epochs=30, batch=256):
     os.makedirs(os.path.dirname(os.path.abspath(out)), exist_ok=True)
     torch.save({"state": net.state_dict(), "classes": CLASSES}, out)
     print("saved", out)
+
+
+def curves(hist, epochs):
+    """Learning curves drawn with cv2 after every epoch: into the dashboard's folder when it is open ($RT758_LIVE, shown as a vision step), else /tmp/rt758_dev/train_curve.png."""
+    import cv2
+    W, H, pad = 900, 300, 40
+    img = np.full((H, W, 3), 255, np.uint8)
+    panels = (("train loss", 0, None), ("val shape accuracy", 1, (0, 1)), ("val axis error median [deg]", 2, None), ("val axis within 37 deg", 3, (0.8, 1)))
+    pw = W // len(panels)
+    for k, (title, i, lim) in enumerate(panels):
+        x0 = k * pw
+        v = np.array([h[i] for h in hist])
+        lo, hi = lim if lim else (0, max(v.max() * 1.1, 1e-6))
+        cv2.rectangle(img, (x0 + pad, pad), (x0 + pw - 10, H - pad), (200, 200, 200), 1)
+        pts = [(int(x0 + pad + (pw - 10 - pad) * j / max(1, epochs - 1)), int(H - pad - (H - 2 * pad) * (min(max(val, lo), hi) - lo) / (hi - lo))) for j, val in enumerate(v)]
+        for a, b in zip(pts, pts[1:]):
+            cv2.line(img, a, b, (200, 80, 30), 2, cv2.LINE_AA)
+        for p in pts:
+            cv2.circle(img, p, 2, (200, 80, 30), -1)
+        cv2.putText(img, title, (x0 + pad, pad - 22), cv2.FONT_HERSHEY_SIMPLEX, 0.42, (0, 0, 0), 1, cv2.LINE_AA)
+        cv2.putText(img, f"{v[-1]:.3f}  ({lo:g}..{hi:.3g})", (x0 + pad, pad - 6), cv2.FONT_HERSHEY_SIMPLEX, 0.38, (90, 90, 90), 1, cv2.LINE_AA)
+    cv2.putText(img, f"epoch {len(hist)}/{epochs}", (10, H - 12), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 0, 160), 1, cv2.LINE_AA)
+    live = os.environ.get("RT758_LIVE")
+    path = os.path.join(live, "proc_training.jpg") if live else "/tmp/rt758_dev/train_curve.png"
+    tmp = path + ".tmp.png"
+    cv2.imwrite(tmp, img)
+    os.replace(tmp, path)
 
 
 def evaluate(net, X, cls, axis, dev):

@@ -156,7 +156,7 @@ def scan(rgb, K, T_cam, single_area=None, instances=None):
                   if pred is not None:
                       c = int(np.argmax(pred["probs"]))
                       d["probs"] = pred["probs"]
-                      if part_net.CLASSES[c].endswith(kind) and pred["probs"][c] > 0.7:     # the mating face is seen: the shape is known already
+                      if part_net.CLASSES[c].endswith(kind) and pred["probs"][c] > 0.9:     # the mating face is seen: the shape is known already
                           d["shape"] = part_net.CLASSES[c].rsplit("_", 1)[0]
                       if kind == "socket" and T[:3, 2] @ axis < 0:
                           d["T"] = twin(kind, T)
