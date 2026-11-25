@@ -156,7 +156,10 @@ def report(truth, out):
     for s in ("round", "square", "d_flat", "keyed", "dual"):                 # completed set: both in the bin, still joined (peg axis against the socket's, 6 cm apart)
         P, S = truth["parts"][s + "_peg"], truth["parts"][s + "_socket"]
         inbin = lambda p: 0.60 < p["pos"][0] < 0.81 and abs(p["pos"][1]) < 0.17 and p["pos"][2] < 0.9
+        d_ = np.linalg.norm(np.array(P["pos"]) - np.array(S["pos"]))
         if not (inbin(P) or inbin(S)):
+            if d_ < 0.15:                                                    # still held together (a STOP run): how far from seated
+                lines.append(f"PAIR {s}: origins {d_ * 1000:.0f} mm apart (60 seated), not in the bin")
             continue
         def zax(qt):
             w, x, y, z = qt

@@ -86,16 +86,23 @@ def run(bench, module, steps, out):
     team_pipe.close()
     t0, t_sim = time.time(), bench.ticks
     done = 0
+    import numpy as np
+    names = list(bench.names)
+    tgt = {n: float(v) for n, v in zip(names, bench.arm.get_joint_positions()[0] + bench.bias)}
+    trace = []                                            # (time, targets, actual) in encoder coordinates: <out>/trace.npz shows where the body sags or drops
     try:
         for done in range(1, steps + 1):
             sim_pipe.send(bench.observe())
             cmd = sim_pipe.recv()
             finished = cmd.pop("__done__", False)
             bench.command(cmd)
+            tgt.update({k: float(v) for k, v in cmd.items()})
             bench.step()
+            trace.append((bench.ticks / 120, [tgt[n] for n in names], bench.arm.get_joint_positions()[0] + bench.bias))
             if finished:
                 break
         wall = time.time() - t0
+        np.savez(os.path.join(out, "trace.npz"), names=names, t=[r[0] for r in trace], target=[r[1] for r in trace], actual=[r[2] for r in trace])
         lines = [f"{done} policy steps in {wall:.1f} s wall ({done / wall:.1f} steps/s, sim time {(bench.ticks - t_sim) / 120:.1f} s)"]
         parts = {}
         for name in PARTS:

@@ -12,6 +12,7 @@ import viz
 from rig import HOME
 
 KI = 0.12
+I_MAX = np.radians(3.0)      # integral clamp: unclamped, a lagging torso wound it up 50 deg past its target and then slammed down at 700 deg/s
 FINGERS = {"right": ("gripper_finger_r1", "gripper_finger_r2"), "left": ("gripper_finger_l1", "gripper_finger_l2")}
 FINGER_OPEN, FINGER_CLOSED = 0.05, 0.0          # each finger travels 0..50 mm (URDF: r1/l1 in [-0.05, 0] along -x, r2/l2 in [0, 0.05] along +x): about 100 mm between them when open
 PAD = 0.108                                      # [m] ee origin to the middle of the finger's gripping face along the tool (-z of the ee): URDF joint at 73 mm + EE_FINGER mesh, face 83..133 mm
@@ -65,14 +66,16 @@ class Robot:
         """Ramp from the current (estimated) joints to `target` (physical values), then hold `settle` steps with the integral action."""
         q0 = self.q_est()
         names = list(target)
-        steps = steps or max(15, int(max(abs(target[n] - q0[n]) for n in names) / vmax * 30))
+        # never faster than vmax (torso: 0.6 rad/s): a fixed `steps` used to squat the torso 1.7 rad in 1.5 s, and the body visibly slammed down (traced at 420-520 deg/s)
+        need = int(max(abs(target[n] - q0[n]) / (0.6 if n.startswith("torso") else vmax) for n in names) * 30)
+        steps = max(steps or 15, need)
         integ = {n: 0.0 for n in names}
         for k in range(steps + settle):
             a = smooth((k + 1) / steps)
             goal = {n: q0[n] + a * (target[n] - q0[n]) for n in names}
             qe = self.q_est()
             for n in names:
-                integ[n] += KI * (goal[n] - qe[n])
+                integ[n] = float(np.clip(integ[n] + KI * (goal[n] - qe[n]), -I_MAX, I_MAX))
             yield {n: goal[n] + integ[n] + self.off.get(n, 0.0) for n in names}
 
     def path(self, waypoints, steps_per=6, settle=15):
@@ -90,7 +93,7 @@ class Robot:
             goal = {n: pts[i][n] + a * (pts[i + 1][n] - pts[i][n]) for n in names}
             qe = self.q_est()
             for n in names:
-                integ[n] += KI * (goal[n] - qe[n])
+                integ[n] = float(np.clip(integ[n] + KI * (goal[n] - qe[n]), -I_MAX, I_MAX))
             yield {n: goal[n] + integ[n] + self.off.get(n, 0.0) for n in names}
 
     def line(self, targets, step=0.005, steps_per=4, settle=15, base=None):

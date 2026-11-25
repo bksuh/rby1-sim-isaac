@@ -11,6 +11,7 @@ import kin
 import scan
 import shape
 from robot import FINGERS, PAD, R_SIDE, WORK, together
+from study_calib import clear
 
 PAD_UP = PAD                                           # the ee sits PAD above the pads: hovering `height` above the part puts the ee this much higher
 
@@ -608,12 +609,13 @@ def assemble(robot, peg, sock, log):
         yield from robot.path(wps, steps_per=4, settle=15)
     else:
         yield from robot.line({"right": target(0.0)}, step=0.002, steps_per=6, settle=20)
-    # the socket may have slid back in its grasp while the pin went in: both hands press 4 mm further towards each other along the axis
+    # the socket may have slid back in its grasp while the pin went in, or sit deeper in the hand than estimated (seed 23: 8 mm, the pin stopped 6 mm short and the set
+    # came apart in the bin): both hands press 10 mm further towards each other along the axis; once seated the parts just slip in the fingers
     q = robot.q_est()
     u = (ik.ee_pose("left", q) @ sock.held)[:3, 2]                       # socket opening direction (towards the peg)
     T_l, T_r = ik.ee_pose("left", q), ik.ee_pose("right", q)
-    T_l[:3, 3] += u * 0.004
-    T_r[:3, 3] -= u * 0.004
+    T_l[:3, 3] += u * 0.010
+    T_r[:3, 3] -= u * 0.010
     yield from robot.line({"left": T_l, "right": T_r}, step=0.001, steps_per=6, settle=15)
     snap(robot, "inserted")
     q = robot.q_est()
@@ -633,9 +635,12 @@ def assemble(robot, peg, sock, log):
     elbows = {sd: kin.Chain(next(nm for nm in names if f"{sd}_arm_3" in nm)) for sd in ("left", "right")}
     ELBOW_MIN = 0.90                                                         # parts stand up to 0.864 m
     fails = {}
-    combos = ((0.5, 0.6), (0.6, 0.6), (0.7, 0.6), (0.85, 0.5), (0.85, 0.7))
+    combos = ((0.3, 1.0), (0.5, 0.7), (0.4, 0.8), (0.5, 0.6), (0.7, 0.6), (0.85, 0.5))
+    # the set turns about its joint on the way (degrees about its axis = base y, about vertical, about base x): held as inserted (axis across, grippers level) no torso
+    # posture reaches the bin at all; turned, the arms reach it with the elbows high (study: carry_diag2). Release in any orientation: only the joined set counts.
+    turns = ((180, 20, 0), (45, 0, 0), (-135, 20, 0), (180, -20, 15), (135, -20, 15), (0, 0, 0))
     plan = None
-    for release in [(x, 0.0, z) for z in (0.86, 0.88, 0.90, 0.94) for x in (0.66, 0.64, 0.68)]:
+    for release, turn in [((0.66, 0.0, z), t_) for z in (0.85, 0.87, 0.90) for t_ in turns]:
         for (squat, lean), Z_CARRY in [(c_, zc) for c_ in combos for zc in (1.0, max(1.0, joint[2]))]:
             t1_1, t3_1 = squat, min(squat + lean, ik.LIMITS["torso_3"][1] - 0.02)
             above = np.array([release[0], release[1], Z_CARRY])
@@ -646,10 +651,10 @@ def assemble(robot, peg, sock, log):
                 qq["torso_1"] = q0["torso_1"] + a * (t1_1 - q0["torso_1"])
                 qq["torso_2"] = -2 * qq["torso_1"]
                 qq["torso_3"] = q0["torso_3"] + a * (t3_1 - q0["torso_3"])
-                d = pt - joint
-                Tl, Tr = T_l.copy(), T_r.copy()
-                Tl[:3, 3] += d
-                Tr[:3, 3] += d
+                G = np.eye(4)                                                # joint -> pt, the set turned by the fraction a about its joint
+                G[:3, :3] = kin.rodrigues([0, 0, 1.0], np.radians(a * turn[1])) @ kin.rodrigues([1.0, 0, 0], np.radians(a * turn[2])) @ kin.rodrigues([0, 1.0, 0], np.radians(a * turn[0]))
+                G[:3, 3] = pt - G[:3, :3] @ joint
+                Tl, Tr = G @ T_l, G @ T_r
                 sl = ik.solve("left", Tl, qq)
                 sr = ik.solve("right", Tr, {**qq, **sl}) if sl is not None else None
                 if sr is None:
@@ -662,24 +667,38 @@ def assemble(robot, peg, sock, log):
                     ok = False
                     fails["elbow"] = fails.get("elbow", 0) + 1
                     break
+                if not (clear(qq, ("left",)) and clear(qq, ("right",))):     # each arm vs the body (the sim lets them pass through); not arm vs arm: both grippers hold the set
+                    ok = False
+                    fails["body"] = fails.get("body", 0) + 1
+                    break
                 wps.append({nm: qq[nm] for nm in ik.ARM["left"] + ik.ARM["right"] + ["torso_1", "torso_2", "torso_3"]})
             if ok:
-                plan = (wps, release, (squat, lean))
+                plan = (wps, release, (squat, lean), turn)
                 break
         if plan:
             break
     moved = plan is not None
     if moved:
         yield from robot.path(plan[0], steps_per=4, settle=20)
-        log(f"carried the set to {plan[1]} (torso squat {plan[2][0]:.2f}, lean {plan[2][1]:.2f}, planned in {len(plan[0])} steps)")
+        qa = robot.q_est()
+        lag = sorted(((abs(qa[n] - v), n) for n, v in plan[0][-1].items()), reverse=True)[:3]
+        log("at the bin, joints off their targets: " + ", ".join(f"{n} {np.degrees(e):.1f} deg" for e, n in lag))
+        log(f"carried the set to {plan[1]} turned {plan[3]} (torso squat {plan[2][0]:.2f}, lean {plan[2][1]:.2f}, planned in {len(plan[0])} steps)")
     else:
         log(f"bin not reachable with the set (plans failed: {fails}): letting go where it is")
     snap(robot, "over_bin")
+    if os.path.exists("/tmp/rt758_dev/STOP_BEFORE_RELEASE"):
+        return True
     yield from together(robot.grip("left", 0.05, steps=20), robot.grip("right", 0.05, steps=20))
     yield from robot.wait(15)
     T_l3, T_r3 = ik.ee_pose("left", robot.q_est()), ik.ee_pose("right", robot.q_est())
     T_l3[:3, 3] += T_l3[:3, 2] * 0.08
     T_r3[:3, 3] += T_r3[:3, 2] * 0.08
+    yield from robot.line({"left": T_l3, "right": T_r3}, step=0.01, steps_per=3, settle=5)
+    # hands straight up out of the bin before the torso goes home: squatting back with the hands still low caught them on the bin / set (torso_3 stuck 30 deg off its
+    # target, then broke free at 500 deg/s: the body slammed down)
+    T_l3[:3, 3] += [0, 0, 0.15]
+    T_r3[:3, 3] += [0, 0, 0.15]
     yield from robot.line({"left": T_l3, "right": T_r3}, step=0.01, steps_per=3, settle=5)
     yield from robot.move(dict(WORK), steps=60, settle=5)
     log("set released over the bin")
