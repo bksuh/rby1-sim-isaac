@@ -11,6 +11,7 @@ import numpy as np
 LIVE = os.environ.get("RT758_LIVE")
 COLORS = {"peg": (60, 140, 255), "socket": (255, 190, 40)}          # RGB
 _state = {"parts": [], "events": [], "captions": {}}
+_marks = {}
 _count = 0
 
 
@@ -55,8 +56,37 @@ def parts(found):
     _save_state()
 
 
+_EDGES = [(a, a | b) for a in range(8) for b in (1, 2, 4) if not a & b]     # box corners are indexed by (x, y, z) sign bits (parts_model.corners)
+AXES = ((255, 70, 70), (70, 230, 90), (80, 150, 255))                       # x, y, z: RGB
+
+
+def triad(img, T, K, T_cam, length=0.04, width=2):
+    """The frame's x / y / z axes (red / green / blue) drawn at its origin; returns the origin's pixel or None."""
+    import cv2
+    import kin
+    o = T[:3, 3]
+    uv = kin.project(K, T_cam, np.array([o] + [o + T[:3, i] * length for i in range(3)]))
+    if np.isnan(uv).any():
+        return None
+    uv = uv.astype(int)
+    for i in range(3):
+        cv2.line(img, tuple(uv[0]), tuple(uv[i + 1]), AXES[i], width, cv2.LINE_AA)
+    cv2.circle(img, tuple(uv[0]), 3, (255, 255, 255), -1, cv2.LINE_AA)
+    return uv[0]
+
+
+def tag(img, text, xy, color):
+    """A label on a dark plate (readable on any background)."""
+    import cv2
+    (w, h), _ = cv2.getTextSize(text, cv2.FONT_HERSHEY_SIMPLEX, 0.4, 1)
+    x, y = int(xy[0]), int(xy[1])
+    cv2.rectangle(img, (x - 2, y - h - 4), (x + w + 2, y + 3), (15, 20, 28), -1)
+    cv2.rectangle(img, (x - 2, y - h - 4), (x + w + 2, y + 3), color, 1)
+    cv2.putText(img, text, (x, y), cv2.FONT_HERSHEY_SIMPLEX, 0.4, (235, 240, 245), 1, cv2.LINE_AA)
+
+
 def draw_part(img, kind, T, K, T_cam, color=None, label=""):
-    """Outline of the part's boxes (parts_model) and its mating axis drawn into img (in place)."""
+    """6D pose of a part drawn into img (in place): wireframe of its CAD boxes (parts_model) and its frame's axes (z = mating axis)."""
     import cv2
     import kin
     import parts_model as PM
@@ -65,14 +95,11 @@ def draw_part(img, kind, T, K, T_cam, color=None, label=""):
         uv = kin.project(K, T_cam, c @ T[:3, :3].T + T[:3, 3])
         if np.isnan(uv).any():
             return
-        hull = cv2.convexHull(uv.astype(np.float32)).astype(np.int32)
-        cv2.polylines(img, [hull], True, color, 1, cv2.LINE_AA)
-    o = T[:3, 3]
-    a, b = kin.project(K, T_cam, np.array([o, o + T[:3, 2] * 0.06]))
-    if not (np.isnan(a).any() or np.isnan(b).any()):
-        cv2.arrowedLine(img, tuple(int(v) for v in a), tuple(int(v) for v in b), (255, 40, 40), 1, cv2.LINE_AA, tipLength=0.25)
-        if label:
-            cv2.putText(img, label, (int(a[0]) + 4, int(a[1]) - 4), cv2.FONT_HERSHEY_SIMPLEX, 0.4, (255, 255, 255), 1, cv2.LINE_AA)
+        for a, b in _EDGES:
+            cv2.line(img, tuple(uv[a].astype(int)), tuple(uv[b].astype(int)), color, 1, cv2.LINE_AA)
+    o = triad(img, T, K, T_cam)
+    if o is not None and label:
+        tag(img, label, (o[0] + 8, o[1] - 8), color)
 
 
 def cameras(obs, q, every=3):
@@ -88,10 +115,33 @@ def cameras(obs, q, every=3):
     for key in ("head", "left", "right"):
         img = obs["rgb"][key].copy()
         T_cam = kin.camera_pose(key, q)
+        if key in _marks:                                   # calibrating: every bench marker where the kinematics puts it (red) and the ones detected (green, id)
+            for i in kin.rig.MARKS:
+                uv = kin.project(obs["K"][key], T_cam, kin.corners(i))
+                if not np.isnan(uv).any():
+                    cv2.polylines(img, [uv.astype(np.int32)], True, (255, 60, 60), 1, cv2.LINE_AA)
+            for i, c in _marks[key].items():
+                cv2.polylines(img, [c.astype(np.int32)], True, (60, 255, 120), 2, cv2.LINE_AA)
+                for u, v in c.astype(int):
+                    cv2.circle(img, (u, v), 3, (60, 255, 120), -1, cv2.LINE_AA)
+                tag(img, f"ID {i}", c.min(axis=0) - (0, 4), (60, 255, 120))
         for p in _state["parts"]:
-            draw_part(img, p["kind"], np.array(p["T"]), obs["K"][key], T_cam, label=p["shape"])
-        cv2.putText(img, f"{key}  t={obs['time']:.1f}s", (6, 16), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (255, 255, 0), 1, cv2.LINE_AA)
+            draw_part(img, p["kind"], np.array(p["T"]), obs["K"][key], T_cam, label=" ".join(x for x in (p["kind"], p["shape"]) if x))
         _jpg(f"cam_{key}.jpg", img)
+    _state["time"] = float(obs["time"])
+    _save_state()
+
+
+def calib_marks(key, found):
+    """Markers detected by `key` at the current calibration pose (drawn on the live camera pictures); calib_marks(None, None) ends the calibration overlay."""
+    if not LIVE:
+        return
+    if key is None:
+        _marks.clear()
+        _state["t0"] = _state.get("time", 0.0)              # the attempt clock starts after calibration (calibration time is not counted)
+        _save_state()
+    else:
+        _marks[key] = found
 
 
 def markers(rgb, found, K, T_cam):

@@ -140,6 +140,7 @@ class Robot:
             with open(cache) as f:
                 self.off = json.load(f)
             viz.event(f"offsets from {os.path.basename(cache)} (calibration skipped)")
+            viz.calib_marks(None, None)
             yield {}
             return
         rng = np.random.default_rng(seed)
@@ -158,11 +159,13 @@ class Robot:
             pics = []
             for key in ("head", "left", "right"):
                 found = calib.detect(self.obs["rgb"][key])
+                viz.calib_marks(key, found)
                 if found:
                     self.views.append((key, self.obs["K"][key], q, found))
                 pics.append(viz.markers(self.obs["rgb"][key], found, self.obs["K"][key], kin.camera_pose(key, self.q_est())) if viz.LIVE else None)
             if viz.LIVE:
                 viz.show("calibration", np.hstack(pics), f"pose {k}/{poses}: markers found (green), predicted with no offsets (red)")
+        viz.calib_marks(None, None)
         self.off, before, after = calib.estimate(self.views)
         viz.event(f"calibrated: {len(self.views)} views, marker rms {before:.1f} -> {after:.1f} px")
         if cache:
