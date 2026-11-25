@@ -635,11 +635,12 @@ def assemble(robot, peg, sock, log):
     # to the release height. Every waypoint keeps both elbows above ELBOW_MIN (parts stand up to 0.864 m); no deep squats (the body itself brushed the parts).
     names = [c for _, _, _, c, _, _ in kin.rig.JOINTS]
     elbows = {sd: kin.Chain(next(nm for nm in names if f"{sd}_arm_3" in nm)) for sd in ("left", "right")}
-    Z_CARRY, ELBOW_MIN = max(1.0, joint[2]), 0.93
+    ELBOW_MIN = 0.90                                                         # parts stand up to 0.864 m
+    fails = {}
     combos = ((0.5, 0.6), (0.6, 0.6), (0.7, 0.6), (0.85, 0.5), (0.85, 0.7))
     plan = None
     for release in [(x, 0.0, z) for z in (0.86, 0.88, 0.90, 0.94) for x in (0.66, 0.64, 0.68)]:
-        for squat, lean in combos:
+        for (squat, lean), Z_CARRY in [(c_, zc) for c_ in combos for zc in (1.0, max(1.0, joint[2]))]:
             t1_1, t3_1 = squat, min(squat + lean, ik.LIMITS["torso_3"][1] - 0.02)
             above = np.array([release[0], release[1], Z_CARRY])
             stops = [joint + (above - joint) * a for a in np.linspace(0, 1, 21)[1:]] + [above + (np.array(release) - above) * a for a in np.linspace(0, 1, 9)[1:]]
@@ -657,11 +658,13 @@ def assemble(robot, peg, sock, log):
                 sr = ik.solve("right", Tr, {**qq, **sl}) if sl is not None else None
                 if sr is None:
                     ok = False
+                    fails["ik"] = fails.get("ik", 0) + 1
                     break
                 qq.update(sl)
                 qq.update(sr)
                 if min(elbows[sd].pose(qq)[2, 3] for sd in ("left", "right")) < ELBOW_MIN:
                     ok = False
+                    fails["elbow"] = fails.get("elbow", 0) + 1
                     break
                 wps.append({nm: qq[nm] for nm in ik.ARM["left"] + ik.ARM["right"] + ["torso_1", "torso_2", "torso_3"]})
             if ok:
@@ -674,7 +677,7 @@ def assemble(robot, peg, sock, log):
         yield from robot.path(plan[0], steps_per=4, settle=20)
         log(f"carried the set to {plan[1]} (torso squat {plan[2][0]:.2f}, lean {plan[2][1]:.2f}, planned in {len(plan[0])} steps)")
     else:
-        log("bin not reachable with the set: letting go where it is")
+        log(f"bin not reachable with the set (plans failed: {fails}): letting go where it is")
     snap(robot, "over_bin")
     yield from together(robot.grip("left", 0.05, steps=20), robot.grip("right", 0.05, steps=20))
     yield from robot.wait(15)
