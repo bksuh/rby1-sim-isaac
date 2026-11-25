@@ -57,7 +57,7 @@ KIND = {"right": "peg", "left": "socket"}
 DIR = {"right": np.array([0, 1.0, 0]), "left": np.array([0, -1.0, 0])}        # roughly where each hand's part faces: at the other hand
 
 
-def search(center):
+def search(center, F=F):
     """`center`: the part put dead centre and square-on in the other hand's camera ("socket": its opening is the harder one to read). The other part is held still with its
     face at F; its holder's camera ("viewer") looks at the centred part; the centred part's holder ("holder") is turned so that its camera sees F."""
     holder = "left" if center == "socket" else "right"
@@ -91,11 +91,33 @@ def search(center):
     return None
 
 
+def second_look(best):
+    """The other part centred next: a pose pair with the roles swapped, the face that stays put where the first pose left it (both hands move, at the same time). The swapped
+    search from a few faces near it; the one nearest the first pose's joints (shortest move)."""
+    other = "peg" if best["centred"] == "socket" else "socket"
+    face = np.array(best["socket_face"] if other == "peg" else best["peg_tip"])
+    found = []
+    for dz in (0.0, -0.06, -0.12):
+        for dx in (0.0, 0.05):
+            r = search(other, F=face + np.array([dx, 0, dz]))
+            if r is not None:
+                found.append((sum(abs(v - best["q"][n]) for n, v in r["q"].items()), r))
+    return min(found, key=lambda f: f[0])[1] if found else None
+
+
 if __name__ == "__main__":
     best = search(os.environ.get("MEET_CENTER", "socket"))
     if best is None:
         print("nothing reachable")
         sys.exit(1)
+    best["second_look"] = second_look(best)
+    if best["second_look"]:
+        lk = best["second_look"]
+        qq = {**RB.WORK, **lk["q"]}
+        print("second look:", lk["centred"], "centred; peg tip at pixel", kin.project(K, kin.camera_pose("left", qq), np.array(lk["peg_tip"])[None])[0].round(0), "of the left camera,",
+              f"joint move {sum(abs(v - best['q'][n]) for n, v in lk['q'].items()):.2f} rad, oblique {lk['oblique_view_angle']:.0f} deg")
+    else:
+        print("no second look found")
     q = {**RB.WORK, **best["q"]}
     for side, M_key, point, normal in (("left", "left", np.array(best["peg_tip"]), np.array(best["pin_dir"])), ("right", "right", np.array(best["socket_face"]), np.array(best["opening_dir"]))):
         T_cam = kin.camera_pose(M_key, q)

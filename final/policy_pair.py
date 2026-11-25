@@ -1,6 +1,6 @@
 """Dev policy, both arms at once: scan; the right arm picks a face-down peg WHILE the left arm picks a face-down socket (back grasps); both hands go to the meet pose
-(meet_pose.json, study_meet.py), where the left wrist camera sees the peg's pins and the right wrist camera the socket's opening; each part's shape is matched against the CAD
-meshes (shape.py). Everything shows on the dashboard (dev_run.py --gui)."""
+(meet_pose.json, study_meet.py): the socket's opening square-on in the right wrist camera; then both hands to the second pose with the peg's pins square-on in the left
+wrist camera; each part's shape is matched against the CAD meshes (shape.py). Everything shows on the dashboard (dev_run.py --gui)."""
 import json
 import os
 
@@ -76,6 +76,26 @@ def pick(side, cands):
     return None
 
 
+def look(part, side):
+    """Shape of the part `side` holds, from the other hand's camera (shape.py); a later look overrides an earlier one."""
+    cam, q = OBSERVER[side], ROBOT.q_est()
+    T_part = ik.ee_pose(side, q) @ part["held"]
+    RESULT[f"input_{part['kind']}"] = dict(rgb=ROBOT.obs["rgb"][cam].copy(), K=ROBOT.obs["K"][cam], T_cam=kin.camera_pose(cam, q), T_part=T_part)    # for offline tests
+    r = shape.classify(ROBOT.obs["rgb"][cam], ROBOT.obs["K"][cam], kin.camera_pose(cam, q), part["kind"], T_part, name=f"shape_{part['kind']}")
+    if r is None:
+        log(f"{part['kind']} not in the {cam} camera's view")
+        return
+    if r["shape"] is None:
+        log(f"{part['kind']} in the {side} hand: opening not seen (held the wrong way round?)")
+        return
+    part["shape"] = r["shape"]
+    part["held"] = np.linalg.inv(ik.ee_pose(side, q)) @ r["T"]          # the in-hand pose refined by the match
+    RESULT["shapes"][part["kind"]] = (r, part)
+    RESULT[f"img_{cam}"] = ROBOT.obs["rgb"][cam].copy()
+    log(f"{part['kind']} in the {side} hand is {r['shape']} (scores {r['scores']})")
+    publish_parts()
+
+
 def flow():
     yield from ROBOT.move(dict(WORK), steps=90, settle=10)
     yield from ROBOT.calibrate(12)
@@ -90,26 +110,15 @@ def flow():
     if not held:
         yield {}
         return
-    T = {side: np.array(MEET[side]) for side in ("right", "left")}
-    ok = yield from together(*(ROBOT.reach(side, T[side], steps=60, settle=25, seed=MEET["q"]) for side in ("right", "left")))
-    log(f"meet pose reached: {dict(zip(('right', 'left'), ok))}")
-    q = ROBOT.q_est()
-    for side, part in held.items():
-        cam = OBSERVER[side]
-        T_part = ik.ee_pose(side, q) @ part["held"]
-        RESULT[f"input_{part['kind']}"] = dict(rgb=ROBOT.obs["rgb"][cam].copy(), K=ROBOT.obs["K"][cam], T_cam=kin.camera_pose(cam, q), T_part=T_part)    # for offline tests
-        r = shape.classify(ROBOT.obs["rgb"][cam], ROBOT.obs["K"][cam], kin.camera_pose(cam, q), part["kind"], T_part, name=f"shape_{part['kind']}")
-        if r is None:
-            log(f"{part['kind']} not in the {cam} camera's view")
+    # first pose: the socket square-on in the right camera (the peg is seen too, obliquely: a provisional answer); second pose: the peg square-on in the left camera
+    for n, pose, sides in ((1, MEET, ("left", "right")), (2, MEET.get("second_look"), ("right",))):
+        sides = [s for s in sides if s in held]
+        if pose is None or not sides:
             continue
-        if r["shape"] is None:
-            log(f"{part['kind']} in the {side} hand: opening not seen (held the wrong way round?)")
-            continue
-        part["shape"] = r["shape"]
-        part["held"] = np.linalg.inv(ik.ee_pose(side, q)) @ r["T"]          # the in-hand pose refined by the match
-        RESULT["shapes"][part["kind"]] = (r, part)
-        log(f"{part['kind']} in the {side} hand is {r['shape']} (scores {r['scores']})")
-        RESULT[f"img_{cam}"] = ROBOT.obs["rgb"][cam].copy()
+        ok = yield from together(*(ROBOT.reach(s, np.array(pose[s]), steps=None if n == 2 else 60, settle=20, seed=pose["q"]) for s in ("right", "left")))
+        log(f"look {n}: pose reached {dict(zip(('right', 'left'), ok))}")
+        for side in sides:
+            look(held[side], side)
     publish_parts()
     yield from ROBOT.wait(30)
     yield {}
