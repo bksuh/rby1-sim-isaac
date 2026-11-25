@@ -650,11 +650,22 @@ def assemble(robot, peg, sock, log):
 
     names = [c for _, _, _, c, _, _ in kin.rig.JOINTS]
     elbows = {sd: kin.Chain(next(nm for nm in names if f"{sd}_arm_3" in nm)) for sd in ("left", "right")}
-    ELBOW_MIN, LEAN_MAX = 0.90, 0.5                                           # parts stand up to 0.864 m; trunk lean = torso_1 + torso_2 + torso_3
-    torsos = [(t1, -2 * t1, t3) for t1, t3 in ((0.7, 1.2), (0.6, 1.1), (0.85, 1.35), (0.7, 1.0), (0.5, 1.0), (0.85, 1.05)) if t3 - t1 <= LEAN_MAX + 1e-6]
-    turns = ((45, 0, 0), (180, 20, 0), (-135, 20, 0), (135, 20, 0), (90, 20, 0), (0, 0, 0))
+    # trunk lean up to 1.0 rad (user: bending is fine as long as it is slow; move() caps the torso speed): with the set turned 25 deg about vertical both grippers
+    # come inside the side walls and the set goes all the way down; held straight across, the grippers sat on the walls and the set fell the last 7 cm apart
+    ELBOW_MIN, LEAN_MAX = 0.90, 1.0                                           # parts stand up to 0.864 m; trunk lean = torso_1 + torso_2 + torso_3
+    torsos = [(t1, -2 * t1, t3) for t1, t3 in ((0.6, 1.1), (0.7, 1.2), (0.5, 1.15), (0.4, 1.2), (0.3, 1.1), (0.3, 1.3), (0.4, 1.4)) if t3 - t1 <= LEAN_MAX + 1e-6]
+    turns = ((135, 25, 0), (180, 25, 0), (135, -25, 0), (180, -25, 0), (90, 25, 0), (90, -25, 0), (45, 25, 0), (45, -25, 0))
     fails, plan, t_plan = {}, None, time.time()
-    for release in [(x, 0.0, z) for z in (0.95, 0.92, 0.98) for x in (0.66, 0.68, 0.64)]:
+
+    def hands_inside(qq):
+        """Both grippers inside the bin walls at the release point (so they can follow the set below the rim)."""
+        for sd in ("left", "right"):
+            p_ = ik.ee_pose(sd, qq)[:3, 3]
+            if abs(p_[1]) > 0.15 or not 0.61 < p_[0] < 0.80:
+                return False
+        return True
+
+    for release in [(x, 0.0, z) for z in (0.92, 0.95) for x in (0.68, 0.70, 0.66)]:
         for turn in turns:
             for t1, t2, t3 in torsos:
                 above = np.array([release[0], release[1], max(1.05, joint[2])])
@@ -685,6 +696,9 @@ def assemble(robot, peg, sock, log):
                         fails[why] = fails.get(why, 0) + 1
                         break
                     wps.append({nm: qq[nm] for nm in ik.ARM["left"] + ik.ARM["right"] + ["torso_1", "torso_2", "torso_3"]})
+                if ok and not hands_inside(qq):
+                    ok = False
+                    fails["hands on walls"] = fails.get("hands on walls", 0) + 1
                 if ok:
                     plan = (wps, release, turn, (t1, t2, t3))
                     break
