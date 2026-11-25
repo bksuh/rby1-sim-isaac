@@ -2,6 +2,7 @@
 picked, and a stand-in for assembly (both parts dropped into the bin: the in-air insertion is not written yet). Each returns its result as the generator's value."""
 import json
 import os
+import time
 
 import numpy as np
 
@@ -11,7 +12,7 @@ import kin
 import scan
 import shape
 from robot import FINGERS, PAD, R_SIDE, WORK, together
-from study_calib import clear
+from study_calib import R_ARM, _arm, clear
 
 PAD_UP = PAD                                           # the ee sits PAD above the pads: hovering `height` above the part puts the ee this much higher
 
@@ -498,6 +499,12 @@ def put_down_top(robot, side, part, log):
 
 
 # ------------------------------------------------------------------ in-air insertion and bin placement
+BIN_FLOOR = 0.786                       # bin floor top [m]
+# the bin (inner X 0.60-0.81, Y +-0.174) as 5 cells of a 2 x 3 grid (~10 x 11 cm each; 5 strips would be 7 cm, narrower than a socket): one set per cell,
+# filled in this order (far row first: the hand reaches it with the trunk upright)
+BIN_CELLS = [(0.7575, 0.116), (0.7575, 0.0), (0.7575, -0.116), (0.6525, 0.116), (0.6525, 0.0)]
+CELL_HALF = (0.0525, 0.058)
+BIN_USED = []                           # cells holding a set (this attempt)
 SOCKET_DEPTH, PLATE = 0.039, 0.021      # socket back face to opening face; peg back face to the face of its plate (the pin starts there)
 RELEASE = np.array([0.68, 0.0, 0.86])   # the joint's centre when both hands let go: bin interior X 0.60-0.81, floor at 0.786: about 3 cm above it
 CARRY_LEAN = 0.6                        # torso lean for the bin (the hands keep their grip on the set while only the torso moves: both move as one)
@@ -622,84 +629,189 @@ def assemble(robot, peg, sock, log):
     ESTIMATES["peg"], ESTIMATES["socket"] = ik.ee_pose("right", q) @ peg.held, ik.ee_pose("left", q) @ sock.held
     if os.path.exists("/tmp/rt758_dev/STOP_AFTER_INSERT") or os.path.exists("/tmp/rt758_dev/STOP_BEFORE_INSERT"):
         return True
-    # carry: torso lean and both arms together along one planned path: at each of N steps the torso leans a little further and both arms are solved so that the
-    # set moves in a straight line to a release point over the bin, the two hands keeping their relative pose (the set is not pulled apart). Planned whole before moving.
+    # bin placement with one arm (two arms on the set had to bend the trunk 57 deg to reach the bin, and letting go with both at once pulled the set apart):
+    # 1. both hands turn the set about its joint so the socket opening points 15 deg up: the peg then sits in the socket by its weight;
+    # 2. the peg hand lets go and backs off; 3. the socket hand alone carries the set to the bin (high over the zones, the set yawed so the opening faces forward,
+    # the torso at most a little bent: the arm reaches out), lowers it, lets go.
     q0 = robot.q_est()
     T_l, T_r = ik.ee_pose("left", q0), ik.ee_pose("right", q0)
-    joint = (T_l @ sock.held)[:3, :3] @ np.array([0, 0, SOCKET_DEPTH]) + (T_l @ sock.held)[:3, 3]
-    plan = None
-    # the torso half straightens while it leans: the shoulders go forward but stay high, the elbows ~1.0 m (squatted further down they reached 0.92 m and brushed parts)
-    # path: the set stays high (its joint at least Z_CARRY) while it travels forward over the zones and the torso leans; only over the bin does it go straight down
-    # to the release height. Every waypoint keeps both elbows above ELBOW_MIN (parts stand up to 0.864 m); no deep squats (the body itself brushed the parts).
+    joint = (T_l @ sock.held)[:3, 3] + (T_l @ sock.held)[:3, :3] @ np.array([0, 0, SOCKET_DEPTH])
+    u0 = (T_l @ sock.held)[:3, 2]                                            # socket opening direction
+
+    def turn(rz, up, frac=1.0):
+        """Rotation about the joint: yaw rz, then the opening raised `up` degrees (both in degrees, scaled by frac)."""
+        Rz = kin.rodrigues([0, 0, 1.0], np.radians(frac * rz))
+        u = Rz @ u0
+        h = np.cross(u, [0, 0, 1.0])
+        h /= max(np.linalg.norm(h), 1e-9)
+        R = kin.rodrigues(h, np.radians(frac * up)) @ Rz
+        if (R @ u0)[2] < (Rz @ u0)[2]:
+            R = kin.rodrigues(h, -np.radians(frac * up)) @ Rz
+        return R
+
+    def moved(R, at):
+        G = np.eye(4)
+        G[:3, :3], G[:3, 3] = R, at - R @ joint
+        return G
+
+    tilt = None
+    # 1. tilt in place, both hands (raised a little if the arms need it); 15 deg (at 25 the one-arm carry reaches no bin cell)
+    for UP, lift in [(15.0, l_) for l_ in (0.0, 0.03, 0.05)]:
+        wps, qq = [], dict(q0)
+        for k in range(1, 11):
+            G = moved(turn(0, UP, k / 10), joint + [0, 0, lift * k / 10])
+            sl = ik.solve("left", G @ T_l, qq)
+            sr = ik.solve("right", G @ T_r, {**qq, **sl}) if sl is not None else None
+            if sr is None:
+                break
+            qq.update(sl)
+            qq.update(sr)
+            wps.append({n: qq[n] for n in ik.ARM["left"] + ik.ARM["right"]})
+        if len(wps) == 10:
+            tilt = (wps, lift)
+            break
+    if tilt is None:
+        log("cannot tilt the set opening-up: letting go where it is")
+        yield from together(robot.grip("left", 0.05, steps=20), robot.grip("right", 0.05, steps=20))
+        yield from robot.move(dict(WORK), steps=60, settle=5)
+        return True
+    yield from robot.path(tilt[0], steps_per=4, settle=15)
+    joint = joint + [0, 0, tilt[1]]
+    R0 = turn(0, UP)
+    # 2. the peg hand lets go, backs off along its tool axis, rises, goes to its working pose
+    yield from robot.grip("right", 0.05, steps=40)                         # slowly, then a pause, then backed off slowly: the peg fell out on a quick let-go (seed 8)
+    yield from robot.wait(20)
+    T_r2 = ik.ee_pose("right", robot.q_est())
+    T_r2[:3, 3] += T_r2[:3, 2] * 0.08
+    yield from robot.line({"right": T_r2}, step=0.003, steps_per=3, settle=5)
+    T_r2[:3, 3] += [0, 0, 0.10]
+    yield from robot.line({"right": T_r2}, step=0.01, steps_per=3, settle=5)
+    yield from robot.move({n: WORK[n] for n in ik.ARM["right"]}, settle=5)
+    snap(robot, "peg_hand_free")
+    # 3. the socket hand alone to the bin
+    q1 = robot.q_est()
+    T_l1 = ik.ee_pose("left", q1)
+    ELBOW_MIN = 0.87                                                         # parts stand up to 0.864 m
     names = [c for _, _, _, c, _, _ in kin.rig.JOINTS]
-    elbows = {sd: kin.Chain(next(nm for nm in names if f"{sd}_arm_3" in nm)) for sd in ("left", "right")}
-    ELBOW_MIN = 0.90                                                         # parts stand up to 0.864 m
-    fails = {}
-    combos = ((0.3, 1.0), (0.5, 0.7), (0.4, 0.8), (0.5, 0.6), (0.7, 0.6), (0.85, 0.5))
-    # the set turns about its joint on the way (degrees about its axis = base y, about vertical, about base x): held as inserted (axis across, grippers level) no torso
-    # posture reaches the bin at all; turned, the arms reach it with the elbows high (study: carry_diag2). Release in any orientation: only the joined set counts.
-    turns = ((180, 20, 0), (45, 0, 0), (-135, 20, 0), (180, -20, 15), (135, -20, 15), (0, 0, 0))
-    plan = None
-    for release, turn in [((0.66, 0.0, z), t_) for z in (0.85, 0.87, 0.90) for t_ in turns]:
-        for (squat, lean), Z_CARRY in [(c_, zc) for c_ in combos for zc in (1.0, max(1.0, joint[2]))]:
-            t1_1, t3_1 = squat, min(squat + lean, ik.LIMITS["torso_3"][1] - 0.02)
-            above = np.array([release[0], release[1], Z_CARRY])
-            stops = [joint + (above - joint) * a for a in np.linspace(0, 1, 21)[1:]] + [above + (np.array(release) - above) * a for a in np.linspace(0, 1, 9)[1:]]
-            wps, qq, ok = [], dict(q0), True
+    elbow = kin.Chain(next(nm for nm in names if "left_arm_3" in nm))
+    torsos = ((q1["torso_1"], q1["torso_2"], q1["torso_3"]), (0.7, -1.4, 0.95), (0.85, -1.7, 1.15), (0.6, -1.2, 0.85))   # trunk lean 0.20 .. 0.30 rad
+    fails, plan, t_plan = {}, None, time.time()
+    # carried at 1.10-1.15 m: lower, the stretched arm's elbow sank to 0.85 m over the socket zone mid-way (offline study one_path)
+    # ponytail: fixed elbow floor; checking the known table parts under the elbow would allow lower paths
+    def set_points(T_e):
+        """Corners of the socket and peg-plate boxes and the fingertips / wrist, for the hand pose T_e."""
+        T_sk = T_e @ sock.held
+        T_pg = T_sk @ rel[0.0]
+        pts = [T_e[:3, 3], T_e[:3, 3] - T_e[:3, 2] * (PAD + 0.025)]
+        for T, (sx, sy, sz) in ((T_sk, (0.084, 0.066, 0.039)), (T_pg, (0.072, 0.054, 0.021))):
+            pts += [T[:3, :3] @ np.array([cx * sx / 2, cy * sy / 2, cz * sz]) + T[:3, 3] for cx in (-1, 1) for cy in (-1, 1) for cz in (0, 1)]
+        return np.array(pts)
+
+    def inside_bin(release, rz, cell):
+        """The set and the fingers inside the bin interior (X 0.60-0.81, Y +-0.174) with 1.5 cm to spare, once lowered: placed over the rim, the socket caught the wall while
+        being lowered, tipped, and the peg slid off its pin (seed 23)."""
+        P = set_points(moved(turn(rz, UP) @ R0.T, np.array(release)) @ T_l1)
+        P[:, 2] -= P[:, 2].min() - (BIN_FLOOR + 0.004)                      # as it will be once lowered onto the floor
+        low = P[P[:, 2] < 0.85]                                              # below the rim (walls 46 mm, top 0.826 m) + 2.4 cm: these must be inside
+        cx, cy = BIN_CELLS[cell]
+        in_bin = (low[:, 0] > 0.61).all() and (low[:, 0] < 0.80).all() and (np.abs(low[:, 1]) < 0.164).all()
+        body = P[2:]                                                         # the set itself (not the hand) inside its cell, 1 cm over the cell line allowed
+        in_cell = (np.abs(body[:, 0] - cx) < CELL_HALF[0] + 0.01).all() and (np.abs(body[:, 1] - cy) < CELL_HALF[1] + 0.01).all()
+        return in_bin and in_cell
+
+    # release points: the joint around each free cell's centre, the set inside that cell once lowered; free cells in order, the first one with a plan wins
+    def over_walls(qq):
+        """Forearm and gripper above the bin walls (top 0.826 m) where they cross them: the forearm rested on the near wall and the hand could not go down (seed 8)."""
+        for a_, b_ in _arm("left", qq)[1:]:
+            for t_ in np.linspace(0, 1, 9):
+                p_ = a_ + t_ * (b_ - a_)
+                near_wall = (abs(p_[0] - 0.598) < 0.06 and abs(p_[1]) < 0.20) or (abs(abs(p_[1]) - 0.177) < 0.06 and 0.58 < p_[0] < 0.83) or (abs(p_[0] - 0.812) < 0.06 and abs(p_[1]) < 0.20)
+                if near_wall and p_[2] < 0.826 + R_ARM + 0.01:
+                    return False
+        return True
+
+    cands = [((BIN_CELLS[c][0] + dx, BIN_CELLS[c][1] + dy, z), zc, rz, c) for c in range(len(BIN_CELLS)) if c not in BIN_USED for zc in (1.10, 1.15) for z in (0.87, 0.89)
+             for dx in (0.0, -0.03, 0.03, -0.05) for dy in (0.0, 0.03, -0.03) for rz in (60, 90, 30, 45, 0, 120)]
+    cands = [c_ for c_ in cands if inside_bin(c_[0], c_[2], c_[3])]
+    for release, zc, rz, cell in cands:
+        for t1, t2, t3 in torsos:
+            above = np.array([release[0], release[1], max(zc, joint[2])])
+            stops = [joint + (above - joint) * a for a in np.linspace(0, 1, 16)[1:]] + [above + (np.array(release) - above) * a for a in np.linspace(0, 1, 7)[1:]]
+            wps, qq, ok = [], dict(q1), True
             for k, pt in enumerate(stops):
-                a = min(1.0, (k + 1) / 20)                                   # the torso finishes leaning by the time the set is over the bin
-                qq["torso_1"] = q0["torso_1"] + a * (t1_1 - q0["torso_1"])
-                qq["torso_2"] = -2 * qq["torso_1"]
-                qq["torso_3"] = q0["torso_3"] + a * (t3_1 - q0["torso_3"])
-                G = np.eye(4)                                                # joint -> pt, the set turned by the fraction a about its joint
-                G[:3, :3] = kin.rodrigues([0, 0, 1.0], np.radians(a * turn[1])) @ kin.rodrigues([1.0, 0, 0], np.radians(a * turn[2])) @ kin.rodrigues([0, 1.0, 0], np.radians(a * turn[0]))
-                G[:3, 3] = pt - G[:3, :3] @ joint
-                Tl, Tr = G @ T_l, G @ T_r
-                sl = ik.solve("left", Tl, qq)
-                sr = ik.solve("right", Tr, {**qq, **sl}) if sl is not None else None
-                if sr is None:
+                a = min(1.0, (k + 1) / 15)
+                qq["torso_1"] = q1["torso_1"] + a * (t1 - q1["torso_1"])
+                qq["torso_2"] = q1["torso_2"] + a * (t2 - q1["torso_2"])
+                qq["torso_3"] = q1["torso_3"] + a * (t3 - q1["torso_3"])
+                R = turn(a * rz, UP)
+                sl = ik.solve("left", moved(R @ R0.T, pt) @ T_l1, qq)     # the set: turned R R0^T about its joint, the joint at pt
+                if sl is None:
                     ok = False
                     fails["ik"] = fails.get("ik", 0) + 1
                     break
                 qq.update(sl)
-                qq.update(sr)
-                if min(elbows[sd].pose(qq)[2, 3] for sd in ("left", "right")) < ELBOW_MIN:
+                if elbow.pose(qq)[2, 3] < ELBOW_MIN:
                     ok = False
                     fails["elbow"] = fails.get("elbow", 0) + 1
                     break
-                if not (clear(qq, ("left",)) and clear(qq, ("right",))):     # each arm vs the body (the sim lets them pass through); not arm vs arm: both grippers hold the set
+                if not clear(qq, ("left",)):
                     ok = False
                     fails["body"] = fails.get("body", 0) + 1
                     break
-                wps.append({nm: qq[nm] for nm in ik.ARM["left"] + ik.ARM["right"] + ["torso_1", "torso_2", "torso_3"]})
+                if not over_walls(qq):
+                    ok = False
+                    fails["wall"] = fails.get("wall", 0) + 1
+                    break
+                wps.append({n: qq[n] for n in ik.ARM["left"] + ["torso_1", "torso_2", "torso_3"]})
             if ok:
-                plan = (wps, release, (squat, lean), turn)
+                plan = (wps, release, rz, (t1, t2, t3), cell)
                 break
         if plan:
             break
-    moved = plan is not None
-    if moved:
-        yield from robot.path(plan[0], steps_per=4, settle=20)
-        qa = robot.q_est()
-        lag = sorted(((abs(qa[n] - v), n) for n, v in plan[0][-1].items()), reverse=True)[:3]
-        log("at the bin, joints off their targets: " + ", ".join(f"{n} {np.degrees(e):.1f} deg" for e, n in lag))
-        log(f"carried the set to {plan[1]} turned {plan[3]} (torso squat {plan[2][0]:.2f}, lean {plan[2][1]:.2f}, planned in {len(plan[0])} steps)")
+    if plan:
+        yield from robot.path(plan[0], steps_per=8, settle=20)              # half the speed of the two-arm carry: the peg only rests in the socket
+        BIN_USED.append(plan[4])
+        log(f"socket hand carried the set to bin cell {plan[4] + 1} at {tuple(round(v, 3) for v in plan[1])} (yaw {plan[2]}, opening {UP:.0f} deg up, trunk lean {sum(plan[3]):.2f} rad; planned in {time.time() - t_plan:.1f} s)")
     else:
-        log(f"bin not reachable with the set (plans failed: {fails}): letting go where it is")
+        log(f"bin not reachable with one arm ({len(cands)} release points inside the bin, plans failed: {fails}): letting go where it is")
+    if plan:
+        # set it down, not drop it (seed 23: seated over the bin, apart after a 5 cm drop):
+        # down onto the floor by squatting the torso a little (trunk angle kept: torso_1 + torso_2 + torso_3 constant, the shoulders go straight down; the arm alone
+        # could not reach lower and opened 14 cm over the floor: seed 6), 2 mm of hand height per step, until the floor holds the set (the hand stops following)
+        q_c = robot.q_est()
+        z_need = set_points(ik.ee_pose("left", q_c))[:, 2].min() - BIN_FLOOR
+        yield from robot.wait(15)
+        base = ik.ee_pose("left", robot.q_est())[2, 3] - ik.ee_pose("left", q_c)[2, 3]
+        went, lag = 0.0, 0.0
+        for _ in range(80):
+            q_n = dict(q_c)
+            h = 0.01
+            q_n.update(torso_1=q_c["torso_1"] + h, torso_2=q_c["torso_2"] - 2 * h, torso_3=q_c["torso_3"] + h)
+            dzdh = (ik.ee_pose("left", q_n)[2, 3] - ik.ee_pose("left", q_c)[2, 3]) / h
+            if dzdh > -0.05:
+                break                                                        # squatting no longer lowers the hand
+            step = 0.002 if went > z_need - 0.03 else 0.006                  # quick until 3 cm over the expected contact
+            h = step / -dzdh
+            q_c.update(torso_1=q_c["torso_1"] + h, torso_2=q_c["torso_2"] - 2 * h, torso_3=q_c["torso_3"] + h)
+            if q_c["torso_1"] > ik.LIMITS["torso_1"][1] - 0.05 or q_c["torso_2"] < ik.LIMITS["torso_2"][0] + 0.05:
+                break
+            for _ in range(4):
+                yield {n: q_c[n] + robot.off.get(n, 0.0) for n in ("torso_1", "torso_2", "torso_3")}
+            went += step
+            lag = ik.ee_pose("left", robot.q_est())[2, 3] - ik.ee_pose("left", q_c)[2, 3] - base
+            if step == 0.002 and lag > 0.004:
+                break
+        log(f"set lowered {went * 1000:.0f} mm by squatting (expected {z_need * 1000:.0f}; hand {lag * 1000:.1f} mm behind when stopped)")
     snap(robot, "over_bin")
     if os.path.exists("/tmp/rt758_dev/STOP_BEFORE_RELEASE"):
         return True
-    yield from together(robot.grip("left", 0.05, steps=20), robot.grip("right", 0.05, steps=20))
+    yield from robot.grip("left", 0.05, steps=40)                          # opened slowly: a snap open kicked the set
     yield from robot.wait(15)
-    T_l3, T_r3 = ik.ee_pose("left", robot.q_est()), ik.ee_pose("right", robot.q_est())
+    T_l3 = ik.ee_pose("left", robot.q_est())
     T_l3[:3, 3] += T_l3[:3, 2] * 0.08
-    T_r3[:3, 3] += T_r3[:3, 2] * 0.08
-    yield from robot.line({"left": T_l3, "right": T_r3}, step=0.01, steps_per=3, settle=5)
-    # hands straight up out of the bin before the torso goes home: squatting back with the hands still low caught them on the bin / set (torso_3 stuck 30 deg off its
-    # target, then broke free at 500 deg/s: the body slammed down)
-    T_l3[:3, 3] += [0, 0, 0.15]
-    T_r3[:3, 3] += [0, 0, 0.15]
-    yield from robot.line({"left": T_l3, "right": T_r3}, step=0.01, steps_per=3, settle=5)
+    yield from robot.line({"left": T_l3}, step=0.004, steps_per=3, settle=5)
+    T_l3[:3, 3] += [0, 0, 0.15]                                              # straight up out of the bin before the torso goes home
+    yield from robot.line({"left": T_l3}, step=0.01, steps_per=3, settle=5)
     yield from robot.move(dict(WORK), steps=60, settle=5)
     log("set released over the bin")
     return True

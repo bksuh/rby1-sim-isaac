@@ -14,14 +14,18 @@ ROOT = Path(os.environ.get("RT758", "/home/hyoseok/rt758-assembly")) / "sim"
 HERE = Path(__file__).resolve().parent
 
 
-def prepare(out, seed, calibrate=False):
-    """Environment the policy process inherits: offsets cached per seed (the scene draws them from the seed), the seed for dev file names."""
+def prepare(out, seed, calibrate=False, test=False):
+    """Environment the policy process inherits: offsets cached per seed (the scene draws them from the seed), the seed for dev file names.
+    test=True: the hidden offsets are zero (reset) and the policy skips calibration (RT758_NO_CALIB)."""
     Path(out).mkdir(parents=True, exist_ok=True)
     cache = Path(out) / f"offsets_seed{seed}.json"
     if calibrate:
         cache.unlink(missing_ok=True)
     os.environ["RT758_CALIB_CACHE"] = str(cache)
     os.environ["RT758_SEED"] = str(seed)
+    os.environ.pop("RT758_NO_CALIB", None)
+    if test:
+        os.environ["RT758_NO_CALIB"] = "1"
 
 
 def clear_live(live):
@@ -49,10 +53,11 @@ def start_dashboard(live):
     pid.write_text(str(dash.pid))
 
 
-def reset(bench, seed, only=None):
+def reset(bench, seed, only=None, test=False):
     """Put an open bench into the state a fresh Bench(seed) starts in: the course's restore() re-lays the parts from the rng and homes the robot; the rng is re-seeded first and the
     offsets drawn after the layout, in Bench.__init__'s order, so the layout and the offsets are those of `seed`.
-    only="round" (test runs): every other part is parked far behind the robot, gravity off, so the table holds just that one pair."""
+    only="round" (test runs): every other part is parked far behind the robot, gravity off, so the table holds just that one pair.
+    test=True: no hidden offsets; with `only`, the pair lies face down at a random spot and turn in its zone (drawn from the seed: every seed a new layout)."""
     import numpy as np
     from isaacsim.core.prims import RigidPrim
     from layout import PARTS
@@ -64,6 +69,20 @@ def reset(bench, seed, only=None):
     bench.restore()
     amplitudes = [0.0003 if n.startswith("gripper") else np.deg2rad(1.) for n in bench.names]
     bench.bias = bench.rng.uniform(-1., 1., len(bench.names)) * amplitudes
+    if test:
+        bench.bias = np.zeros(len(bench.names))
+    if only and test:
+        from layout import PICKUP, TABLE, body_corners
+        from scipy.spatial.transform import Rotation
+        rng = np.random.default_rng(1000 + seed)
+        for role, (xmin, xmax, ymin, ymax) in PICKUP.items():
+            name = f"{only}_{role}"
+            R = Rotation.from_euler("z", rng.uniform(-np.pi, np.pi)) * Rotation.from_euler("x", 180, degrees=True)      # face down: the graspable rest
+            c = R.apply(body_corners(name))
+            lo, hi = c.min(axis=0), c.max(axis=0)
+            xy = rng.uniform([xmin - lo[0] + .01, ymin - lo[1] + .01], [xmax - hi[0] - .01, ymax - hi[1] - .01])
+            views[name].set_world_poses(np.array([[*xy, TABLE - lo[2] + .001]], np.float32), np.array([R.as_quat()[[3, 0, 1, 2]]], np.float32))
+            views[name].set_velocities(np.zeros((1, 6), np.float32))
     if only:
         for i, n in enumerate(n for n in PARTS if not n.startswith(only + "_")):
             views[n].disable_gravities()
@@ -89,6 +108,9 @@ def run(bench, module, steps, out):
     import numpy as np
     names = list(bench.names)
     tgt = {n: float(v) for n, v in zip(names, bench.arm.get_joint_positions()[0] + bench.bias)}
+    part_views = {n: RigidPrim("/World/Parts/" + n) for n in PARTS}
+    for pv in part_views.values():
+        pv.initialize()
     trace = []                                            # (time, targets, actual) in encoder coordinates: <out>/trace.npz shows where the body sags or drops
     try:
         for done in range(1, steps + 1):
@@ -98,11 +120,12 @@ def run(bench, module, steps, out):
             bench.command(cmd)
             tgt.update({k: float(v) for k, v in cmd.items()})
             bench.step()
-            trace.append((bench.ticks / 120, [tgt[n] for n in names], bench.arm.get_joint_positions()[0] + bench.bias))
+            trace.append((bench.ticks / 120, [tgt[n] for n in names], bench.arm.get_joint_positions()[0] + bench.bias,
+                          [pv.get_world_poses()[0][0] for pv in part_views.values()]))
             if finished:
                 break
         wall = time.time() - t0
-        np.savez(os.path.join(out, "trace.npz"), names=names, t=[r[0] for r in trace], target=[r[1] for r in trace], actual=[r[2] for r in trace])
+        np.savez(os.path.join(out, "trace.npz"), names=names, t=[r[0] for r in trace], target=[r[1] for r in trace], actual=[r[2] for r in trace], part_names=list(part_views), parts=[r[3] for r in trace])
         lines = [f"{done} policy steps in {wall:.1f} s wall ({done / wall:.1f} steps/s, sim time {(bench.ticks - t_sim) / 120:.1f} s)"]
         parts = {}
         for name in PARTS:

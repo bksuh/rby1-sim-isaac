@@ -138,6 +138,9 @@ class Robot:
         """Visit `poses` random poses around the working posture, look at the bench markers with the three cameras, fit the joint zero offsets (calib.py).
         Dev runs (RT758_CALIB_CACHE set by dev_run.py: one file per scene seed, whose offsets are fixed) reuse the offsets fitted on an earlier run of the same seed.
         The course draws new offsets every attempt (seed None), so the real policy always calibrates."""
+        if os.environ.get("RT758_NO_CALIB"):                # dev test runs: the bench has no hidden offsets
+            viz.event("test run: no offsets, calibration skipped")
+            return
         cache = os.environ.get("RT758_CALIB_CACHE")
         if cache and os.path.exists(cache):
             with open(cache) as f:

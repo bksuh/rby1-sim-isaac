@@ -57,10 +57,10 @@ def main():
         else:
             print(f"job {job_file.stem}: {Path(job['module']).name} seed {job['seed']} steps {job['steps']}", flush=True)
             importlib.reload(dev_run)              # edited reset / run code picked up without restarting the simulator
-            dev_run.prepare(args.out, job["seed"], job.get("calibrate", False))
+            dev_run.prepare(args.out, job["seed"], job.get("calibrate", False), job.get("test", False))
             if not args.headless:
                 dev_run.clear_live(live)
-            dev_run.reset(bench, job["seed"], job.get("only"))
+            dev_run.reset(bench, job["seed"], job.get("only"), job.get("test", False))
             text = dev_run.run(bench, job["module"], job["steps"], args.out)
         print(text, flush=True)
         tmp = jobs / f".{job_file.stem}.txt"
