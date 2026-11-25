@@ -10,7 +10,9 @@ import ik
 import kin
 import scan
 import shape
-from robot import FINGERS, R_SIDE, WORK, together
+from robot import FINGERS, PAD, R_SIDE, WORK, together
+
+PAD_UP = PAD                                           # the ee sits PAD above the pads: hovering `height` above the part puts the ee this much higher
 
 HAND_NET = os.path.join(os.path.dirname(os.path.abspath(__file__)), "models", "hand_net.pt")
 MEET = json.load(open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "meet_pose.json")))
@@ -30,15 +32,82 @@ def gap(robot, side):
     return robot.obs["q"][b] - robot.obs["q"][a]
 
 
+SQUEEZE = 0.003                 # [m] each finger aims this far inside the part's face: ~14 N of grip from the 4500 N/m drive
+
+
+def close_on(robot, side, width, steps=40):
+    """Close centred: each finger aims at width / 2 - SQUEEZE from the hand's centre (not at 0). The finger that touches first pushes the part towards the middle until the
+    other one meets it, so the part always ends centred between the fingers (repeatable in-hand pose), then both press with the squeeze."""
+    yield from robot.grip(side, max(0.0, width / 2 - SQUEEZE), steps=steps)
+
+
 def holding(robot, side, kind):
     """The fingers stopped on the part (about its width apart), not closed on air."""
     return gap(robot, side) > grasp.SPEC[kind]["width"] - 0.015
+
+
+def view_pose(side, T_grasp, part_centre, height=0.18):
+    """ee pose above the part, tool down as in T_grasp, shifted sideways so that the wrist camera's image centre falls on the part (the camera looks 32 deg away from the
+    tool axis: straight above the part it does not see it). Newton steps on the horizontal shift."""
+    K = np.array([[305.3, 0, 320], [0, 305.3, 240], [0, 0, 1]])
+    T = T_grasp.copy()
+    T[2, 3] = part_centre[2] + height + PAD_UP
+    for _ in range(8):
+        uv = kin.project(K, T @ kin.MOUNTS[side], part_centre[None])[0]
+        if np.isnan(uv).any():
+            return None
+        err = uv - (320, 240)
+        if np.hypot(*err) < 3:
+            break
+        J = np.zeros((2, 2))
+        for i in range(2):
+            Td = T.copy()
+            Td[i, 3] += 0.001
+            J[:, i] = (kin.project(K, Td @ kin.MOUNTS[side], part_centre[None])[0] - uv) / 0.001
+        T[:2, 3] -= np.linalg.lstsq(J, err, rcond=None)[0]
+    return T
+
+
+def look_down(robot, side, part, log):
+    """Hover where the wrist camera sees the part, re-fit its pose on the table from that close view (SAM 3 mask + the box silhouette on the known table plane).
+    Returns True when part.T was refined."""
+    import sam_client
+    T_grasp = grasp.back_grasp(part.kind, part.T)[0]
+    centre = part.T[:3, 3] + part.T[:3, 2] * 0.02
+    T_view = view_pose(side, T_grasp, centre)
+    if T_view is None or not (yield from robot.reach(side, T_view, settle=12)):
+        return False
+    rgb, K = robot.obs["rgb"][side], robot.obs["K"][side]
+    T_cam = kin.camera_pose(side, robot.q_est())
+    uv = kin.project(K, T_cam, centre[None])[0]
+    best = None
+    for inst in sam_client.parts(rgb):
+        if inst["kind"] != part.kind:
+            continue
+        ys, xs = np.nonzero(inst["mask"])
+        d = np.hypot(xs.mean() - uv[0], ys.mean() - uv[1])
+        if d < 120 and (best is None or d < best[0]):
+            best = (d, inst["mask"])
+    if best is None:
+        log(f"{side}: {part} not found in the close view")
+        return False
+    face = "down" if part.T[2, 2] < -0.8 else "up" if part.T[2, 2] > 0.8 else None
+    sc, f, x, y, yaw, T = scan.fit_blob(part.kind, best[1], K, T_cam, faces=[face] if face else None)
+    # keep the turn closest to the old one (the box looks the same every 180 deg)
+    if T[:3, 0] @ part.T[:3, 0] < 0 and face:
+        Rz = np.diag([-1.0, -1.0, 1.0])
+        T = T.copy()
+        T[:3, :3] = T[:3, :3] @ Rz
+    log(f"{side}: close view moved {part} {np.hypot(*(T[:2, 3] - part.T[:2, 3])) * 1000:.1f} mm (fit IoU {sc:.2f})")
+    part.T = T
+    return True
 
 
 def pick(robot, side, part, log):
     """Back grasp of `part` (planner.Part with T): fingers open on the way above it, down, close, check, lift 12 cm, check. Keeps the grasp pose (put_down returns the part
     there) and the part in the hand (part.held = T_ee^-1 T_part). Returns True when the part is held."""
     kind = part.kind
+    yield from look_down(robot, side, part, log)                   # repeatable grasps: aim at where the part really is
     for T_pre, T_grasp in zip(grasp.back_grasp(kind, part.T, standoff=0.08), grasp.back_grasp(kind, part.T)):
         seed = None
         for start in (None, WORK):                                 # IK from where the arm is, else from the working posture
@@ -51,7 +120,9 @@ def pick(robot, side, part, log):
             continue
         yield from together(robot.grip(side, 0.045, steps=10), robot.reach(side, T_pre, settle=10, seed=seed))
         yield from robot.reach(side, T_grasp, steps=35, settle=15)
-        yield from robot.grip(side, 0.0, steps=25)
+        yield from close_on(robot, side, grasp.SPEC[kind]["width"])
+        a, b = FINGERS[side]
+        log(f"{side}: closed on {part}: part {-(robot.obs['q'][a] + robot.obs['q'][b]) / 2 * 1000:+.1f} mm off the fingers' middle, gap {gap(robot, side) * 1000:.1f} mm")
         if not holding(robot, side, kind):
             log(f"{side}: {part} missed (fingers closed to {gap(robot, side) * 1000:.0f} mm)")
             yield from together(robot.grip(side, 0.045, steps=10), robot.reach(side, T_pre, settle=5))
@@ -163,7 +234,7 @@ def top_pick(robot, side, part, log):
         yield from together(robot.grip(side, 0.05, steps=10), robot.reach(side, T_pre, settle=10, seed=pre))
         yield from robot.reach(side, T_grasp, steps=35, settle=15)
         snap(robot, "top_grasp_before_close")
-        yield from robot.grip(side, 0.0, steps=25)
+        yield from close_on(robot, side, grasp.WIDTH[part.kind][axis])
         if gap(robot, side) < grasp.WIDTH[part.kind][axis] - 0.015:
             log(f"{side}: top grasp of {part} missed (fingers {gap(robot, side) * 1000:.0f} mm)")
             yield from together(robot.grip(side, 0.05, steps=10), robot.reach(side, T_pre, settle=5))
@@ -238,7 +309,7 @@ def handover(robot, giver, part, log):
                 f"origin {fmt(part.held[:3, 3])}")
             yield from robot.reach(receiver, T_r, steps=45, settle=15, seed=sr)
             snap(robot, "handover_receiver_at_grasp")
-            yield from robot.grip(receiver, 0.0, steps=25)
+            yield from close_on(robot, receiver, grasp.WIDTH[part.kind][other])
             if gap(robot, receiver) < grasp.WIDTH[part.kind][other] - 0.015:
                 log(f"handover of {part}: the {receiver} hand closed on air")
                 yield from robot.grip(receiver, 0.05, steps=10)
@@ -358,7 +429,7 @@ def handover_back(robot, holder, taker, part, held_holder, log):
         return False
     yield from together(robot.grip(taker, 0.05, steps=10), robot.reach(taker, T_far, settle=10))
     yield from robot.reach(taker, T_t, steps=40, settle=10)
-    yield from robot.grip(taker, 0.0, steps=25)
+    yield from close_on(robot, taker, grasp.WIDTH[part.kind][part.top_axis])
     yield from robot.grip(holder, 0.05, steps=20)
     part.held = part.held_top
     return True
