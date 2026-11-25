@@ -654,15 +654,18 @@ def assemble(robot, peg, sock, log):
     # come inside the side walls and the set goes all the way down; held straight across, the grippers sat on the walls and the set fell the last 7 cm apart
     ELBOW_MIN, LEAN_MAX = 0.90, 1.0                                           # parts stand up to 0.864 m; trunk lean = torso_1 + torso_2 + torso_3
     torsos = [(t1, -2 * t1, t3) for t1, t3 in ((0.6, 1.1), (0.7, 1.2), (0.5, 1.15), (0.4, 1.2), (0.3, 1.1), (0.1, 1.1), (0.2, 1.2), (0.3, 1.3), (0.4, 1.4)) if t3 - t1 <= LEAN_MAX + 1e-6]   # low torso_3 first: it rises while squatting down
-    turns = ((135, 25, 0), (180, 25, 0), (135, -25, 0), (180, -25, 0), (90, 25, 0), (90, -25, 0), (45, 25, 0), (45, -25, 0))
+    # turns about the set's axis by multiples of 90 deg first: the set lands on a flat face (at 135 it landed on an edge and toppled apart when let go)
+    # 135 first (most completed sets in tests); 180 next; never 90: the socket stands on its narrow side, the set is too tall for the torso to set it down
+    turns = ((135, 25, 0), (135, -25, 0), (135, 35, 0), (135, -35, 0), (180, 25, 0), (180, -25, 0), (180, 35, 0), (180, -35, 0), (45, 25, 0), (45, -25, 0))
     fails, plan, t_plan = {}, None, time.time()
 
     def hands_inside(qq):
         """Both grippers inside the bin walls at the release point (so they can follow the set below the rim)."""
         for sd in ("left", "right"):
-            p_ = ik.ee_pose(sd, qq)[:3, 3]
-            if abs(p_[1]) > 0.15 or not 0.61 < p_[0] < 0.80:
-                return False
+            T_ = ik.ee_pose(sd, qq)
+            for p_ in (T_[:3, 3] - T_[:3, 2] * 0.06, T_[:3, 3] - T_[:3, 2] * (PAD + 0.025)):   # mid-gripper and fingertips (the low part going below the rim);
+                if abs(p_[1]) > 0.13 or not 0.62 < p_[0] < 0.79:            # 4 cm inside the walls: the wrist axis alone at 0.15 let the gripper sit on a side wall
+                    return False
         return True
 
     for release in [(x, 0.0, z) for z in (0.92, 0.95) for x in (0.68, 0.70, 0.66)]:
@@ -758,19 +761,24 @@ def assemble(robot, peg, sock, log):
             T_r[2, 3] -= rest
             if (yield from robot.line({"left": T_l, "right": T_r}, step=0.002, steps_per=5, settle=15)):
                 went += rest
+            else:
+                why += f"; the arms could not lower the last {rest * 1000:.0f} mm"
         log(f"set lowered {went * 1000:.0f} mm (expected {z_need * 1000:.0f}; stopped: {why}; hand {lag * 1000:.1f} mm behind)")
     snap(robot, "over_bin")
     if os.path.exists("/tmp/rt758_dev/STOP_BEFORE_RELEASE"):
         return True
     yield from together(robot.grip("left", 0.05, steps=40), robot.grip("right", 0.05, steps=40))      # slowly: a snap open kicked the set
     yield from robot.wait(20)
+    # straight up out of the bin first, then back: backing off along the axis dragged the parts ~5 mm apart (the pads grip)
     T_l3, T_r3 = ik.ee_pose("left", robot.q_est()), ik.ee_pose("right", robot.q_est())
-    T_l3[:3, 3] += T_l3[:3, 2] * 0.08
-    T_r3[:3, 3] += T_r3[:3, 2] * 0.08
+    T_l3[:3, 3] += [0, 0, 0.20]
+    T_r3[:3, 3] += [0, 0, 0.20]
     yield from robot.line({"left": T_l3, "right": T_r3}, step=0.003, steps_per=3, settle=5)
-    T_l3[:3, 3] += [0, 0, 0.15]                                              # straight up out of the bin before the torso goes home
-    T_r3[:3, 3] += [0, 0, 0.15]
+    T_l3[:3, 3] += T_l3[:3, 2] * 0.06
+    T_r3[:3, 3] += T_r3[:3, 2] * 0.06
     yield from robot.line({"left": T_l3, "right": T_r3}, step=0.01, steps_per=3, settle=5)
+    # home with the fingers still open (closing them on the way back hit the set and flung it), fingers last
+    yield from robot.move({n: v for n, v in WORK.items() if not n.startswith("gripper")}, steps=60, settle=5)
     yield from robot.move(dict(WORK), steps=60, settle=5)
     log("set released over the bin")
     return True
