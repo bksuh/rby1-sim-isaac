@@ -656,7 +656,8 @@ def assemble(robot, peg, sock, log):
     torsos = [(t1, -2 * t1, t3) for t1, t3 in ((0.6, 1.1), (0.7, 1.2), (0.5, 1.15), (0.4, 1.2), (0.3, 1.1), (0.1, 1.1), (0.2, 1.2), (0.3, 1.3), (0.4, 1.4)) if t3 - t1 <= LEAN_MAX + 1e-6]   # low torso_3 first: it rises while squatting down
     # turns about the set's axis by multiples of 90 deg first: the set lands on a flat face (at 135 it landed on an edge and toppled apart when let go)
     # 135 first (most completed sets in tests); 180 next; never 90: the socket stands on its narrow side, the set is too tall for the torso to set it down
-    turns = ((135, 25, 0), (135, -25, 0), (135, 35, 0), (135, -35, 0), (180, 25, 0), (180, -25, 0), (180, 35, 0), (180, -35, 0), (45, 25, 0), (45, -25, 0))
+    turns = ((135, 25, 0), (135, -25, 0), (135, 35, 0), (135, -35, 0), (180, 25, 0), (180, -25, 0), (180, 35, 0), (180, -35, 0), (45, 25, 0), (45, -25, 0),
+             (0, 25, 0), (0, -25, 0), (-135, 25, 0), (-135, -25, 0), (-45, 25, 0), (-45, -25, 0))
     fails, plan, t_plan = {}, None, time.time()
 
     def hands_inside(qq):
@@ -667,6 +668,24 @@ def assemble(robot, peg, sock, log):
                 if abs(p_[1]) > 0.13 or not 0.62 < p_[0] < 0.79:            # 4 cm inside the walls: the wrist axis alone at 0.15 let the gripper sit on a side wall
                     return False
         return True
+
+    FINGERS_OF = {"left": ("ee_finger_l1", "ee_finger_l2"), "right": ("ee_finger_r1", "ee_finger_r2")}
+    finger_chain = {f: kin.Chain(f) for fs in FINGERS_OF.values() for f in fs}
+
+    def set_lowest(qq):
+        """The set's lowest corner at least 1 cm below every finger: with a finger lowest (the 135 deg turn put one under the set) the finger met the floor first,
+        the set was let go 3-5 cm up, rested on the open finger, then dropped off it and tipped 5-8 mm apart (d_flat seed 2)."""
+        T_sk = ik.ee_pose("left", qq) @ sock.held
+        T_pg = T_sk @ rel[0.0]
+        low_set = min((T[:3, :3] @ np.array([cx * sx / 2, cy * sy / 2, cz * sz]) + T[:3, 3])[2]
+                      for T, (sx, sy, sz) in ((T_sk, (0.084, 0.066, 0.039)), (T_pg, (0.072, 0.054, 0.021))) for cx in (-1, 1) for cy in (-1, 1) for cz in (0, 1))
+        low_finger = 9.0
+        for sd, fs in FINGERS_OF.items():
+            tool = -ik.ee_pose(sd, qq)[:3, 2]
+            for f in fs:
+                o = finger_chain[f].pose(qq)[:3, 3]
+                low_finger = min(low_finger, o[2], (o + tool * 0.06)[2])
+        return low_set < low_finger - 0.025                                  # 2.5 cm: with 1 cm the floor was still met ~14 mm early (the finger pads reach further)
 
     for release in [(x, 0.0, z) for z in (0.92, 0.95) for x in (0.68, 0.70, 0.66)]:
         for turn in turns:
@@ -702,6 +721,9 @@ def assemble(robot, peg, sock, log):
                 if ok and not hands_inside(qq):
                     ok = False
                     fails["hands on walls"] = fails.get("hands on walls", 0) + 1
+                if ok and not set_lowest(qq):
+                    ok = False
+                    fails["finger under the set"] = fails.get("finger under the set", 0) + 1
                 if ok:
                     plan = (wps, release, turn, (t1, t2, t3))
                     break
@@ -767,16 +789,22 @@ def assemble(robot, peg, sock, log):
     snap(robot, "over_bin")
     if os.path.exists("/tmp/rt758_dev/STOP_BEFORE_RELEASE"):
         return True
+    log("release: fingers opening")
     yield from together(robot.grip("left", 0.05, steps=40), robot.grip("right", 0.05, steps=40))      # slowly: a snap open kicked the set
     yield from robot.wait(20)
+    snap(robot, "release_open")
+    log("release: fingers open, hands going up")
     # straight up out of the bin first, then back: backing off along the axis dragged the parts ~5 mm apart (the pads grip)
     T_l3, T_r3 = ik.ee_pose("left", robot.q_est()), ik.ee_pose("right", robot.q_est())
     T_l3[:3, 3] += [0, 0, 0.20]
     T_r3[:3, 3] += [0, 0, 0.20]
     yield from robot.line({"left": T_l3, "right": T_r3}, step=0.003, steps_per=3, settle=5)
+    snap(robot, "release_up")
+    log("release: hands up, backing off")
     T_l3[:3, 3] += T_l3[:3, 2] * 0.06
     T_r3[:3, 3] += T_r3[:3, 2] * 0.06
     yield from robot.line({"left": T_l3, "right": T_r3}, step=0.01, steps_per=3, settle=5)
+    log("release: going home")
     # home with the fingers still open (closing them on the way back hit the set and flung it), fingers last
     yield from robot.move({n: v for n, v in WORK.items() if not n.startswith("gripper")}, steps=60, settle=5)
     yield from robot.move(dict(WORK), steps=60, settle=5)
