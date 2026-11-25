@@ -1,0 +1,105 @@
+"""Offline: where should the two hands be so that EACH wrist camera looks at the part the OTHER hand holds, mating face towards it (shape check of both parts at once)?
+A wrist camera sits 67 mm beside the tool axis and looks 32 degrees away from it, so with the hands coaxial neither sees the other part; the hands meet at an angle instead.
+Search (search(center)): the part NOT centred is held still with its face at F; its hand's tool direction (yaw, pitch) and roll are tried, the centred part goes on that
+hand's camera axis at distance L, face square to the camera; then the other hand's roll; keep poses where the other camera sees F near its image centre, both arms solve.
+MEET_CENTER=socket (default: the opening is the harder one to read) or peg; MEET_F=x,y,z.
+Writes meet_pose.json {"right": 4x4 ee, "left": 4x4 ee, ...}.   /isaac-sim/python.sh final/study_meet.py"""
+import itertools
+import json
+import os
+import sys
+
+import numpy as np
+
+sys.path.insert(0, os.environ.get("RT758", "/home/hyoseok/rt758-assembly") + "/sim")
+import grasp  # noqa: E402
+import ik  # noqa: E402
+import kin  # noqa: E402
+import robot as RB  # noqa: E402
+
+K = np.array([[305.3, 0, 320], [0, 305.3, 240], [0, 0, 1]])        # wrist cameras: focal 10 mm, aperture 20.96 x 15.72 mm, 640 x 480
+TIP = {"peg": RB.PAD - grasp.SPEC["peg"]["depth"] + 0.051, "socket": RB.PAD - grasp.SPEC["socket"]["depth"] + 0.039}   # ee origin -> mating face along the tool
+F = np.array([float(v) for v in os.environ.get("MEET_F", "0.42,-0.04,1.05").split(",")])   # the face of the part that is NOT centred (held still)
+
+
+def rot(axis, a):
+    return kin.rodrigues(axis, a)
+
+
+def ee_frame(tool, roll):
+    """ee rotation whose tool axis (-z) is `tool`, x turned by `roll` about it."""
+    z = -tool / np.linalg.norm(tool)
+    a = np.array([0, 0, 1.0]) if abs(z[2]) < 0.9 else np.array([1.0, 0, 0])
+    x0 = np.cross(a, z)
+    x0 /= np.linalg.norm(x0)
+    x = rot(z, roll) @ x0
+    return np.column_stack([x, np.cross(z, x), z])
+
+
+def pose(R, p):
+    T = np.eye(4)
+    T[:3, :3], T[:3, 3] = R, p
+    return T
+
+
+def view(T_ee, M, point, normal):
+    """(pixel distance from the image centre, angle between the face normal and the direction to the camera) for a face at `point` seen by the camera on T_ee."""
+    T_cam = T_ee @ M
+    uv = kin.project(K, T_cam, point[None])[0]
+    if np.isnan(uv).any():
+        return 1e9, 180
+    c = T_cam[:3, 3]
+    ang = np.degrees(np.arccos(np.clip(normal @ (c - point) / np.linalg.norm(c - point), -1, 1)))
+    return float(np.linalg.norm(uv - (320, 240))), float(ang)
+
+
+KIND = {"right": "peg", "left": "socket"}
+DIR = {"right": np.array([0, 1.0, 0]), "left": np.array([0, -1.0, 0])}        # roughly where each hand's part faces: at the other hand
+
+
+def search(center):
+    """`center`: the part put dead centre and square-on in the other hand's camera ("socket": its opening is the harder one to read). The other part is held still with its
+    face at F; its holder's camera ("viewer") looks at the centred part; the centred part's holder ("holder") is turned so that its camera sees F."""
+    holder = "left" if center == "socket" else "right"
+    viewer = "right" if holder == "left" else "left"
+    side = 1.0 if holder == "left" else -1.0                                                 # the socket stays to the left (+y) of the peg
+    cands = []
+    rolls = np.radians(np.arange(0, 360, 30))
+    for yaw, pitch, roll_v, L in itertools.product(np.radians(range(-60, 61, 15)), np.radians(range(-30, 31, 15)), rolls, (0.16, 0.20, 0.24)):
+        u_v = rot([0, 0, 1], yaw) @ rot([1, 0, 0], pitch) @ DIR[viewer]                     # the viewer's own part's facing direction
+        T_v = pose(ee_frame(u_v, roll_v), F - u_v * TIP[KIND[viewer]])
+        cam_v = T_v @ kin.MOUNTS[viewer]
+        P = cam_v[:3, 3] + cam_v[:3, 2] * L                                                  # the centred part's face on the viewer camera's axis
+        u_h = -cam_v[:3, 2]                                                                  # facing the viewer camera
+        if np.linalg.norm(P - F) < 0.10 or side * (P[1] - F[1]) < 0.06 or P[0] < 0.36 or P[2] < 0.98:   # clear of the other part (on its side), of the body, of the table
+            continue
+        for roll_h in rolls:
+            T_h = pose(ee_frame(u_h, roll_h), P - u_h * TIP[KIND[holder]])
+            d, ang = view(T_h, kin.MOUNTS[holder], F, u_v)
+            if d < 200 and ang < 45:
+                cands.append((d + 2 * ang, {viewer: T_v, holder: T_h}, {KIND[holder]: (P, u_h), KIND[viewer]: (F, u_v)}, L, ang))
+    cands.sort(key=lambda c: c[0])
+    print(f"{len(cands)} candidate pairs where both cameras see the other part; solving the arms from the best")
+    q = dict(RB.WORK)
+    for score, T, faces, L, ang in cands[:300]:
+        sols = {s_: ik.solve(s_, T[s_], q) for s_ in ("right", "left")}
+        if any(v is None for v in sols.values()):
+            continue
+        return {"right": T["right"].tolist(), "left": T["left"].tolist(), "peg_tip": faces["peg"][0].tolist(), "pin_dir": faces["peg"][1].tolist(),
+                "socket_face": faces["socket"][0].tolist(), "opening_dir": faces["socket"][1].tolist(), "centred": center, "L": L,
+                "q": {**sols["right"], **sols["left"]}, "score": score, "oblique_view_angle": ang}
+    return None
+
+
+if __name__ == "__main__":
+    best = search(os.environ.get("MEET_CENTER", "socket"))
+    if best is None:
+        print("nothing reachable")
+        sys.exit(1)
+    q = {**RB.WORK, **best["q"]}
+    for side, M_key, point, normal in (("left", "left", np.array(best["peg_tip"]), np.array(best["pin_dir"])), ("right", "right", np.array(best["socket_face"]), np.array(best["opening_dir"]))):
+        T_cam = kin.camera_pose(M_key, q)
+        print(side, "camera sees the partner face at pixel", kin.project(K, T_cam, point[None])[0].round(0), "distance", round(float(np.linalg.norm(T_cam[:3, 3] - point)), 3))
+    print({k: v for k, v in best.items() if k not in ("right", "left", "q")})
+    with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "meet_pose.json"), "w") as f:
+        json.dump(best, f, indent=1)

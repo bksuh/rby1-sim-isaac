@@ -1,6 +1,7 @@
 """Development harness for the final project: the course bench (headless) with the policy in a SPAWNED process (as in the course's _2_scene.py: the policy imports cv2/scipy, which
 crash inside Kit), no GUI clock. The harness knows the injected offsets and part poses and hands them to the policy's report() at the end, for evaluation only.
   RT758=/home/hyoseok/rt758-assembly /isaac-sim/python.sh -u final/dev_run.py POLICY.py [--seed N] [--steps N] [--out DIR] [--gui]
+To keep the simulator open between runs, use final/dev_server.py (it reuses the functions here).
 """
 import argparse
 import multiprocessing as mp
@@ -13,50 +14,110 @@ ROOT = Path(os.environ.get("RT758", "/home/hyoseok/rt758-assembly")) / "sim"
 HERE = Path(__file__).resolve().parent
 
 
+def prepare(out, seed, calibrate=False):
+    """Environment the policy process inherits: offsets cached per seed (the scene draws them from the seed), the seed for dev file names."""
+    Path(out).mkdir(parents=True, exist_ok=True)
+    cache = Path(out) / f"offsets_seed{seed}.json"
+    if calibrate:
+        cache.unlink(missing_ok=True)
+    os.environ["RT758_CALIB_CACHE"] = str(cache)
+    os.environ["RT758_SEED"] = str(seed)
+
+
+def clear_live(live):
+    """Empty the dashboard folder for a new run (the dashboard itself stays)."""
+    live.mkdir(parents=True, exist_ok=True)
+    for f in live.iterdir():
+        if f.name != "dashboard.pid":
+            f.unlink(missing_ok=True)
+    os.environ["RT758_LIVE"] = str(live)
+
+
+def start_dashboard(live):
+    """The dashboard window (final/dashboard.py, system python3 with PyQt5) on the live folder; the previous one is closed."""
+    import subprocess
+    live.mkdir(parents=True, exist_ok=True)
+    pid = live / "dashboard.pid"
+    if pid.exists():
+        try:
+            os.kill(int(pid.read_text()), 15)
+        except (ProcessLookupError, ValueError):
+            pass
+    clear_live(live)
+    clean = {k: v for k, v in os.environ.items() if k in ("DISPLAY", "HOME", "USER", "XAUTHORITY", "XDG_RUNTIME_DIR", "LANG")}     # not Isaac's PYTHONPATH / PYTHONHOME
+    dash = subprocess.Popen(["/usr/bin/python3", str(HERE / "dashboard.py"), str(live)], env={**clean, "PATH": "/usr/bin:/bin"}, start_new_session=True)
+    pid.write_text(str(dash.pid))
+
+
+def reset(bench, seed):
+    """Put an open bench into the state a fresh Bench(seed) starts in: the course's restore() re-lays the parts from the rng and homes the robot; the rng is re-seeded first and the
+    offsets drawn after the layout, in Bench.__init__'s order, so the layout and the offsets are those of `seed`."""
+    import numpy as np
+    bench.rng = np.random.default_rng(seed)
+    bench.restore()
+    amplitudes = [0.0003 if n.startswith("gripper") else np.deg2rad(1.) for n in bench.names]
+    bench.bias = bench.rng.uniform(-1., 1., len(bench.names)) * amplitudes
+
+
+def run(bench, module, steps, out):
+    """One policy run on the bench (policy in a fresh spawned process, so edited code is picked up); returns the summary and the policy's report text."""
+    from isaacsim.core.prims import RigidPrim
+    from layout import PARTS
+    ctx = mp.get_context("spawn")
+    sim_pipe, team_pipe = ctx.Pipe()
+    import dev_worker
+    worker = ctx.Process(target=dev_worker.serve, args=(team_pipe, module, str(HERE)), daemon=True)
+    worker.start()
+    team_pipe.close()
+    t0, t_sim = time.time(), bench.ticks
+    done = 0
+    try:
+        for done in range(1, steps + 1):
+            sim_pipe.send(bench.observe())
+            cmd = sim_pipe.recv()
+            finished = cmd.pop("__done__", False)
+            bench.command(cmd)
+            bench.step()
+            if finished:
+                break
+        wall = time.time() - t0
+        lines = [f"{done} policy steps in {wall:.1f} s wall ({done / wall:.1f} steps/s, sim time {(bench.ticks - t_sim) / 120:.1f} s)"]
+        parts = {}
+        for name in PARTS:
+            view = RigidPrim("/World/Parts/" + name)
+            view.initialize()
+            pos, quat = view.get_world_poses()
+            parts[name] = {"pos": [float(v) for v in pos[0]], "quat": [float(v) for v in quat[0]]}
+        sim_pipe.send({"__report__": ({"names": list(bench.names), "bias": [float(b) for b in bench.bias], "parts": parts}, out)})
+        lines.append(sim_pipe.recv())
+    except (EOFError, BrokenPipeError):
+        lines = [f"policy process died after {done} steps (traceback above)"]
+    finally:
+        worker.terminate()
+        worker.join()
+    return "\n".join(lines)
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("module")
     ap.add_argument("--seed", type=int, default=1)
     ap.add_argument("--steps", type=int, default=600, help="policy steps (1/30 s of simulation each)")
     ap.add_argument("--out", default="/tmp/rt758_dev")
-    ap.add_argument("--gui", action="store_true", help="open the Isaac Sim window to watch (DISPLAY must be set); slower than headless")
+    ap.add_argument("--gui", action="store_true", help="open the Isaac Sim window and the dashboard to watch (DISPLAY must be set); slower than headless")
+    ap.add_argument("--calibrate", action="store_true", help="calibrate even when offsets fitted on an earlier run of this seed are cached")
     args = ap.parse_args()
     args.module = str(Path(args.module).resolve())      # before the chdir into the course folder
     sys.path.insert(0, str(ROOT))
     os.chdir(ROOT)
     os.environ.setdefault("ISAAC_ROOT", "/isaac-sim")
-    Path(args.out).mkdir(parents=True, exist_ok=True)
+    prepare(args.out, args.seed, args.calibrate)
+    if args.gui:
+        start_dashboard(Path(args.out) / "live")
     scene = __import__("_2_scene")
     app = scene.launch(not args.gui)
     bench = scene.Bench(app, seed=args.seed)
-    ctx = mp.get_context("spawn")
-    sim_pipe, team_pipe = ctx.Pipe()
-    import dev_worker
-    worker = ctx.Process(target=dev_worker.serve, args=(team_pipe, args.module, str(HERE)), daemon=True)
-    worker.start()
-    team_pipe.close()
-    t0 = time.time()
-    done = 0
-    for done in range(1, args.steps + 1):
-        sim_pipe.send(bench.observe())
-        cmd = sim_pipe.recv()
-        finished = cmd.pop("__done__", False)
-        bench.command(cmd)
-        bench.step()
-        if finished:
-            break
-    wall = time.time() - t0
-    print(f"{done} policy steps in {wall:.1f} s wall ({done / wall:.1f} steps/s, sim time {bench.ticks / 120:.1f} s)", flush=True)
-    from isaacsim.core.prims import RigidPrim
-    parts = {}
-    for name in scene.__dict__.get("PARTS", None) or __import__("layout").PARTS:
-        view = RigidPrim("/World/Parts/" + name)
-        view.initialize()
-        pos, quat = view.get_world_poses()
-        parts[name] = {"pos": [float(v) for v in pos[0]], "quat": [float(v) for v in quat[0]]}
-    sim_pipe.send({"__report__": ({"names": list(bench.names), "bias": [float(b) for b in bench.bias], "parts": parts}, args.out)})
-    print(sim_pipe.recv(), flush=True)
-    worker.terminate()
+    print(run(bench, args.module, args.steps, args.out), flush=True)
     app.close()
 
 

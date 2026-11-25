@@ -1,10 +1,14 @@
 """The robot side of the policy as generators: self.obs is the latest observation (set by the policy before every step), each generator yields one command dict per simulation step.
 Commands are encoder targets: the physical target plus the estimated zero offset, plus an integral term on the encoder error (the drive settles short of its target)."""
+import json
+import os
+
 import numpy as np
 
 import calib
 import ik
 import kin
+import viz
 from rig import HOME
 
 KI = 0.12
@@ -71,9 +75,10 @@ class Robot:
         for _ in range(steps):
             yield {a: -opening, b: opening}
 
-    def reach(self, side, T, steps=None, settle=20, w_rot=1.0):
-        """The ee frame of `side` to the 4x4 pose T (IK from the current estimated joints, then a joint move). Returns False (StopIteration value) when IK fails."""
-        sol = ik.solve(side, T, self.q_est(), w_rot=w_rot)
+    def reach(self, side, T, steps=None, settle=20, w_rot=1.0, seed=None):
+        """The ee frame of `side` to the 4x4 pose T (IK from the current estimated joints, or from `seed` joints when given, then a joint move). Returns False (StopIteration
+        value) when IK fails."""
+        sol = ik.solve(side, T, {**self.q_est(), **(seed or {})}, w_rot=w_rot)
         if sol is None:
             return False
         yield from self.move(sol, steps=steps, settle=settle)
@@ -84,7 +89,16 @@ class Robot:
             yield {}
 
     def calibrate(self, poses=12, seed=5, move_steps=24, settle=8):
-        """Visit `poses` random poses around the working posture, look at the bench markers with the three cameras, fit the joint zero offsets (calib.py)."""
+        """Visit `poses` random poses around the working posture, look at the bench markers with the three cameras, fit the joint zero offsets (calib.py).
+        Dev runs (RT758_CALIB_CACHE set by dev_run.py: one file per scene seed, whose offsets are fixed) reuse the offsets fitted on an earlier run of the same seed.
+        The course draws new offsets every attempt (seed None), so the real policy always calibrates."""
+        cache = os.environ.get("RT758_CALIB_CACHE")
+        if cache and os.path.exists(cache):
+            with open(cache) as f:
+                self.off = json.load(f)
+            viz.event(f"offsets from {os.path.basename(cache)} (calibration skipped)")
+            yield {}
+            return
         rng = np.random.default_rng(seed)
         ranges = {**{f"torso_{i}": 0.10 for i in (1, 2, 3, 4, 5)}, "torso_0": 0.05, "head_0": 0.35, "head_1": 0.20,
                   **{f"{s}_arm_{i}": r for s in ("left", "right") for i, r in enumerate((0.15, 0.15, 0.20, 0.20, 0.25, 0.20, 0.30))}}
@@ -93,9 +107,34 @@ class Robot:
             target = dict(WORK) if k == 0 else {n: WORK.get(n, 0.0) + rng.uniform(-r, r) for n, r in ranges.items()}
             yield from self.move(target, steps=move_steps, settle=settle)
             q = dict(self.obs["q"])
+            pics = []
             for key in ("head", "left", "right"):
                 found = calib.detect(self.obs["rgb"][key])
                 if found:
                     self.views.append((key, self.obs["K"][key], q, found))
+                pics.append(viz.markers(self.obs["rgb"][key], found, self.obs["K"][key], kin.camera_pose(key, self.q_est())) if viz.LIVE else None)
+            if viz.LIVE:
+                viz.show("calibration", np.hstack(pics), f"pose {k}/{poses}: markers found (green), predicted with no offsets (red)")
         self.off, before, after = calib.estimate(self.views)
+        viz.event(f"calibrated: {len(self.views)} views, marker rms {before:.1f} -> {after:.1f} px")
+        if cache:
+            with open(cache, "w") as f:
+                json.dump(self.off, f)
         yield {}
+
+
+def together(*gens):
+    """Run generators side by side (e.g. one per arm): each step merges their commands, a finished one drops out (its joints hold their last target). Returns their return values."""
+    gens, out = list(gens), [None] * len(gens)
+    live = list(range(len(gens)))
+    while live:
+        cmd = {}
+        for i in list(live):
+            try:
+                cmd.update(next(gens[i]))
+            except StopIteration as e:
+                out[i] = e.value
+                live.remove(i)
+        if live or cmd:
+            yield cmd
+    return out

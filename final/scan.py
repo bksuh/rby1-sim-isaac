@@ -6,6 +6,7 @@ import numpy as np
 import kin
 import parts_model as PM
 import vision
+import viz
 
 TABLE = PM.TABLE
 
@@ -147,4 +148,19 @@ def scan(rgb, K, T_cam, single_area=None):
                               d["T"], d["opening"] = twin(kind, visible[0]), "hidden"
                   out.append(d)
                   rest = np.logical_and(rest, ~cv2.dilate(sil.astype(np.uint8), np.ones((5, 5), np.uint8)).astype(bool))
+    if viz.LIVE:
+        viz.show("scan", draw(rgb, K, T_cam, out), "head camera: colour masks (tint), fitted part boxes, mating axis (red), face + opening")
     return out
+
+
+def draw(rgb, K, T_cam, found):
+    """The scan picture: the colour masks tinted, every fitted silhouette outlined, the face and opening written next to it."""
+    img = rgb.copy()
+    for kind, mask in vision.masks(rgb).items():
+        img[mask > 0] = (0.5 * img[mask > 0] + 0.5 * np.array(viz.COLORS[kind])).astype(np.uint8)
+    for d in found:
+        sil = _full_silhouette(d["kind"], d["T"], K, T_cam, img.shape[:2]).astype(np.uint8)
+        cnts, _ = cv2.findContours(sil, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        cv2.drawContours(img, cnts, -1, (0, 255, 0), 2)
+        viz.draw_part(img, d["kind"], d["T"], K, T_cam, color=(0, 90, 0), label=f"{d['face']} {d['opening'] or ''} {d['score']:.2f}")
+    return img
