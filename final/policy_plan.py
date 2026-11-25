@@ -74,9 +74,8 @@ def flow():
             yield from skills.put_down(ROBOT, a[1], pl.held(a[1]), log)
             pl.put(a[1])
         elif a[0] == "assemble":
-            unseen = {s: pl.held(s) for s in ("right", "left") if not getattr(pl.held(s), "looked", False)}
-            if unseen:                                                  # shape known from the scan, but its turn about the axis (0 / 180) and in-hand pose need a look
-                yield from skills.look(ROBOT, unseen, log)
+            # always look again right before the insertion: the parts may have moved in the fingers since they were picked / identified
+            yield from skills.look(ROBOT, {"right": pl.held("right"), "left": pl.held("left")}, log)
             if os.path.exists("/tmp/rt758_dev/STOP_AFTER_LOOK"):
                 import ik
                 q = ROBOT.q_est()

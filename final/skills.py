@@ -27,13 +27,41 @@ def snap(robot, label):
 BIN = {"right": (0.70, -0.07, 1.00), "left": (0.70, 0.07, 1.00)}       # above the bin (inner X 0.60-0.81, Y +-0.17), each hand on its half
 
 
+Z_SAFE = 1.03                   # [m] ee height for travelling with the tool down: fingertips ~13 cm lower, 4 cm over the tallest resting part (a socket on its side, 84 mm)
+
+
+def approach(robot, side, T, seed=None, settle=10):
+    """To T without sweeping over the table low: up to the safe height first (straight), across at that height, then straight down to T."""
+    q = robot.q_est()
+    T_now = ik.ee_pose(side, q)
+    if T_now[2, 3] < Z_SAFE - 0.01:
+        T_up = T_now.copy()
+        T_up[2, 3] = Z_SAFE
+        yield from robot.line({side: T_up}, step=0.01, steps_per=3, settle=3)
+    T_above = T.copy()
+    T_above[2, 3] = max(T[2, 3], Z_SAFE)
+    ok = yield from robot.reach(side, T_above, settle=5, seed=seed)
+    if ok is False:
+        return False
+    if T_above[2, 3] - T[2, 3] > 0.005:
+        ok = yield from robot.line({side: T}, step=0.01, steps_per=3, settle=settle)
+    return ok is not False
+
+
+def lift(robot, side, dz=0.12, steps_per=4):
+    """Straight up by dz (a held part does not swing into its neighbours)."""
+    T = ik.ee_pose(side, robot.q_est())
+    T[2, 3] += dz
+    yield from robot.line({side: T}, step=0.01, steps_per=steps_per, settle=5)
+
+
 def gap(robot, side):
     """Distance between the two fingers from their encoders [m]."""
     a, b = FINGERS[side]
     return robot.obs["q"][b] - robot.obs["q"][a]
 
 
-SQUEEZE = 0.003                 # [m] each finger aims this far inside the part's face: ~14 N of grip from the 4500 N/m drive
+SQUEEZE = 0.015                 # [m] each finger aims this far inside the part's face: ~67 N (team finger drive capped at 80 N, scene.py on branch team-grip)
 
 
 def close_on(robot, side, width, steps=40):
@@ -119,8 +147,8 @@ def pick(robot, side, part, log):
                 break
         if seed is None:
             continue
-        yield from together(robot.grip(side, 0.045, steps=10), robot.reach(side, T_pre, settle=10, seed=seed))
-        yield from robot.reach(side, T_grasp, steps=35, settle=15)
+        yield from together(robot.grip(side, 0.045, steps=10), approach(robot, side, T_pre, seed=seed))
+        yield from robot.line({side: T_grasp}, step=0.005, steps_per=4, settle=15)
         yield from close_on(robot, side, grasp.SPEC[kind]["width"])
         a, b = FINGERS[side]
         log(f"{side}: closed on {part}: part {-(robot.obs['q'][a] + robot.obs['q'][b]) / 2 * 1000:+.1f} mm off the fingers' middle, gap {gap(robot, side) * 1000:.1f} mm")
@@ -131,9 +159,7 @@ def pick(robot, side, part, log):
         part.T_grasp = T_grasp
         part.held = np.linalg.inv(ik.ee_pose(side, robot.q_est())) @ part.T
         part.looked = False
-        T_lift = T_grasp.copy()
-        T_lift[2, 3] += 0.12
-        yield from robot.reach(side, T_lift, steps=35, settle=10)
+        yield from lift(robot, side, max(0.12, Z_SAFE - T_grasp[2, 3]))
         if not holding(robot, side, kind):
             log(f"{side}: {part} dropped while lifting")
             return False
@@ -171,11 +197,25 @@ def classify(robot, side, part, log):
         T_grasp = ik.ee_pose(side, q) @ part.held
     LOOKS[part.kind] = dict(rgb=robot.obs["rgb"][cam].copy(), K=robot.obs["K"][cam], T_cam=T_cam, grasp=T_grasp, cad=T, net=T_net, side=side, T_ee=ik.ee_pose(side, q))     # dev: for the error picture
     if not os.path.exists("/tmp/rt758_dev/REFINE_LOOK"):
-        # centred closing + the close view make the grasp itself repeatable: the in-hand pose it implies beats the look's estimates (measured: socket 0.4-2.5 mm, 0.3 deg;
-        # the refits added 2-5 mm and 2-5 deg). The look gives the shape and the turn about the axis.
+        # Fuse: while the part sits as it was grasped, the grasp-implied pose is the most accurate (centred closing + close view: socket 0.8 mm / 0.1 deg); when the
+        # camera sees it moved (slipped / turned in the fingers while the arms swung), the camera estimate (hand_net, else the CAD fit) wins.
+        T_vis = T_net if T_net is not None else T
+        moved_mm = np.linalg.norm(T_vis[:3, 3] - T_grasp[:3, 3]) * 1000
+        moved_deg = np.degrees(np.arccos(np.clip(T_vis[:3, 2] @ T_grasp[:3, 2], -1, 1)))
+        if moved_mm > 3.0 or moved_deg > 2.5:
+            T_use = T_grasp.copy()
+            T_use[:3, :3] = _part_frame(T_vis[:3, 2], T_grasp[:3, 0], "x")
+            T_use[:3, 3] = T_vis[:3, 3]
+            log(f"{side}: {part.kind} moved in the hand ({moved_mm:.1f} mm, {moved_deg:.1f} deg from the grasp): using the camera estimate")
+        else:
+            T_use = T_grasp
+            if part.kind == "peg":                                              # the CAD fit places the peg sideways best (0.5 mm), the grasp tilts it best (0.3 deg)
+                T_use = T_grasp.copy()
+                T_use[:3, 3] = T[:3, 3]
+        part.held = np.linalg.inv(ik.ee_pose(side, q)) @ T_use
         part.looked = True
-        ESTIMATES[part.kind] = T_grasp
-        log(f"{side}: {part.kind} is {r['shape']} (in-hand pose from the grasp, turn from the look)")
+        ESTIMATES[part.kind] = T_use
+        log(f"{side}: {part.kind} is {r['shape']}")
         return r["shape"]
     if T_net is not None:
         T = T_net
@@ -190,7 +230,7 @@ def look(robot, held, log):
     """held = {side: part} whose shapes are wanted. The socket reads square-on at the meet pose (right camera), the peg at the second pose (left camera); only the poses
     needed are visited, both hands moving together. Returns {side: shape or None}."""
     out = {}
-    for pose, side in ((MEET, "left"), (MEET["second_look"], "right")):
+    for pose, side in ((MEET["second_look"], "right"), (MEET, "left")):          # the socket last: the meet pose is next to the insertion pose
         if side not in held:
             continue
         yield from together(*(robot.reach(s, np.array(pose[s]), settle=20, seed=pose["q"]) for s in ("right", "left")))
@@ -204,12 +244,12 @@ def put_down(robot, side, part, log):
     T_pre[2, 3] += 0.10
     T_place = part.T_grasp.copy()
     T_place[2, 3] += 0.003                                     # a hair above: let it settle rather than push it into the table
-    yield from robot.reach(side, T_pre, settle=10)
-    yield from robot.reach(side, T_place, steps=30, settle=10)
+    yield from approach(robot, side, T_pre)
+    yield from robot.line({side: T_place}, step=0.005, steps_per=4, settle=10)
     T_now = ik.ee_pose(side, robot.q_est()) @ part.held              # the refined pose (the look fixed its turn about the axis): a later pick starts from it
     part.T = T_now
     yield from robot.grip(side, 0.045, steps=15)
-    yield from robot.reach(side, T_pre, steps=25, settle=5)
+    yield from lift(robot, side, max(0.10, Z_SAFE - T_place[2, 3]))
     log(f"{side}: {part} put back")
     return True
 
@@ -510,8 +550,8 @@ def assemble(robot, peg, sock, log):
     inv = np.linalg.inv
     q0 = {**robot.q_est(), **WORK}
     found = None
-    for c in ((0.40, 0.0, 0.98), (0.40, -0.04, 0.98), (0.46, 0.0, 0.98), (0.40, 0.0, 1.05), (0.46, 0.0, 1.05)):
-        for yaw in np.radians((-30, 30)):
+    for c in ((0.46, 0.0, 1.05), (0.44, 0.0, 1.08), (0.40, 0.0, 1.05), (0.50, 0.0, 1.05), (0.46, 0.0, 0.98)):
+        for yaw in np.radians((0, -15, 15)):                       # axis across (base y): with it the set reaches the bin after the torso lean
             for roll in np.radians((0, 90, 180, 270)):
                 T_s, _ = assembly(np.array(c), yaw, roll, 0.0)
                 Tl = T_s @ inv(sock.held)
@@ -551,24 +591,89 @@ def assemble(robot, peg, sock, log):
     # the head-camera servo (measure() in a loop) is off: the grippers hide the parts, the fits mislead and the loop diverged. Open loop on the looks' estimates.
     yield from robot.line({"right": target(0.02)}, settle=10)
     snap(robot, "insert_ready")
-    yield from robot.line({"right": target(0.0)}, step=0.002, steps_per=6, settle=20)
+    # in with a twist: the peg turns +-4 deg about its own axis while it advances (a square / keyed / D / dual pin caught on the rim finds the angle that drops in),
+    # the last 3 mm pushed past seated
+    q = robot.q_est()
+    T_s_now = ik.ee_pose("left", q) @ sock.held
+    wps, qq, n = [], dict(q), 40
+    for k in range(1, n + 1):
+        g = 0.02 - (0.023 * k / n)
+        th = np.radians(4.0 if peg.shape in ("square", "d_flat", "keyed") else 0.0) * np.sin(2 * np.pi * k / 10)     # a round pin needs no turn; dual has one angle only
+        Rz = np.eye(4)
+        Rz[:2, :2] = [[np.cos(th), -np.sin(th)], [np.sin(th), np.cos(th)]]
+        P = T_s_now @ rel[0.0]
+        P[:3, 3] = P[:3, 3] - P[:3, 2] * g                                  # the peg's own axis points into the socket: back off by g along it
+        sol = ik.solve("right", P @ Rz @ inv(peg.held), qq)
+        if sol is None:
+            break
+        qq.update(sol)
+        wps.append(dict(sol))
+    if len(wps) == n:
+        yield from robot.path(wps, steps_per=4, settle=15)
+    else:
+        yield from robot.line({"right": target(0.0)}, step=0.002, steps_per=6, settle=20)
+    # the socket may have slid back in its grasp while the pin went in: both hands press 4 mm further towards each other along the axis
+    q = robot.q_est()
+    u = (ik.ee_pose("left", q) @ sock.held)[:3, 2]                       # socket opening direction (towards the peg)
+    T_l, T_r = ik.ee_pose("left", q), ik.ee_pose("right", q)
+    T_l[:3, 3] += u * 0.004
+    T_r[:3, 3] -= u * 0.004
+    yield from robot.line({"left": T_l, "right": T_r}, step=0.001, steps_per=6, settle=15)
     snap(robot, "inserted")
     q = robot.q_est()
     ESTIMATES["peg"], ESTIMATES["socket"] = ik.ee_pose("right", q) @ peg.held, ik.ee_pose("left", q) @ sock.held
     if os.path.exists("/tmp/rt758_dev/STOP_AFTER_INSERT") or os.path.exists("/tmp/rt758_dev/STOP_BEFORE_INSERT"):
         return True
-    # carry: lean (rigid), then both hands straight to the release point
-    sq = robot.q_est()["torso_1"]
-    yield from robot.move({"torso_1": sq, "torso_2": -2 * sq, "torso_3": sq + CARRY_LEAN}, settle=10)
-    q = robot.q_est()
-    T_l, T_r = ik.ee_pose("left", q), ik.ee_pose("right", q)
+    # carry: torso lean and both arms together along one planned path: at each of N steps the torso leans a little further and both arms are solved so that the
+    # set moves in a straight line to a release point over the bin, the two hands keeping their relative pose (the set is not pulled apart). Planned whole before moving.
+    q0 = robot.q_est()
+    T_l, T_r = ik.ee_pose("left", q0), ik.ee_pose("right", q0)
     joint = (T_l @ sock.held)[:3, :3] @ np.array([0, 0, SOCKET_DEPTH]) + (T_l @ sock.held)[:3, 3]
-    d = RELEASE - joint
-    T_l2, T_r2 = T_l.copy(), T_r.copy()
-    T_l2[:3, 3] += d
-    T_r2[:3, 3] += d
-    moved = yield from robot.line({"left": T_l2, "right": T_r2}, step=0.01, steps_per=4)
-    if not moved:
+    plan = None
+    # the torso half straightens while it leans: the shoulders go forward but stay high, the elbows ~1.0 m (squatted further down they reached 0.92 m and brushed parts)
+    # path: the set stays high (its joint at least Z_CARRY) while it travels forward over the zones and the torso leans; only over the bin does it go straight down
+    # to the release height. Every waypoint keeps both elbows above ELBOW_MIN (parts stand up to 0.864 m); no deep squats (the body itself brushed the parts).
+    names = [c for _, _, _, c, _, _ in kin.rig.JOINTS]
+    elbows = {sd: kin.Chain(next(nm for nm in names if f"{sd}_arm_3" in nm)) for sd in ("left", "right")}
+    Z_CARRY, ELBOW_MIN = max(1.0, joint[2]), 0.93
+    combos = ((0.5, 0.6), (0.6, 0.6), (0.7, 0.6), (0.85, 0.5), (0.85, 0.7))
+    plan = None
+    for release in [(x, 0.0, z) for z in (0.86, 0.88, 0.90, 0.94) for x in (0.66, 0.64, 0.68)]:
+        for squat, lean in combos:
+            t1_1, t3_1 = squat, min(squat + lean, ik.LIMITS["torso_3"][1] - 0.02)
+            above = np.array([release[0], release[1], Z_CARRY])
+            stops = [joint + (above - joint) * a for a in np.linspace(0, 1, 21)[1:]] + [above + (np.array(release) - above) * a for a in np.linspace(0, 1, 9)[1:]]
+            wps, qq, ok = [], dict(q0), True
+            for k, pt in enumerate(stops):
+                a = min(1.0, (k + 1) / 20)                                   # the torso finishes leaning by the time the set is over the bin
+                qq["torso_1"] = q0["torso_1"] + a * (t1_1 - q0["torso_1"])
+                qq["torso_2"] = -2 * qq["torso_1"]
+                qq["torso_3"] = q0["torso_3"] + a * (t3_1 - q0["torso_3"])
+                d = pt - joint
+                Tl, Tr = T_l.copy(), T_r.copy()
+                Tl[:3, 3] += d
+                Tr[:3, 3] += d
+                sl = ik.solve("left", Tl, qq)
+                sr = ik.solve("right", Tr, {**qq, **sl}) if sl is not None else None
+                if sr is None:
+                    ok = False
+                    break
+                qq.update(sl)
+                qq.update(sr)
+                if min(elbows[sd].pose(qq)[2, 3] for sd in ("left", "right")) < ELBOW_MIN:
+                    ok = False
+                    break
+                wps.append({nm: qq[nm] for nm in ik.ARM["left"] + ik.ARM["right"] + ["torso_1", "torso_2", "torso_3"]})
+            if ok:
+                plan = (wps, release, (squat, lean))
+                break
+        if plan:
+            break
+    moved = plan is not None
+    if moved:
+        yield from robot.path(plan[0], steps_per=4, settle=20)
+        log(f"carried the set to {plan[1]} (torso squat {plan[2][0]:.2f}, lean {plan[2][1]:.2f}, planned in {len(plan[0])} steps)")
+    else:
         log("bin not reachable with the set: letting go where it is")
     snap(robot, "over_bin")
     yield from together(robot.grip("left", 0.05, steps=20), robot.grip("right", 0.05, steps=20))
