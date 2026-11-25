@@ -31,7 +31,12 @@ def run(bench, job):
         bench.world.render()
     views = {}
     t0 = time.time()
+    jit_m, jit_deg = float(job.get("jitter_mm", 4)) / 1000, float(job.get("jitter_deg", 6))
+    arm_noise = np.radians(float(job.get("arm_noise_deg", 0)))
+    reseed = int(job.get("reseed_every", 0))
     for i in range(count):
+        if reseed and i and i % reseed == 0:                           # another layout behind the hands
+            dev_run.reset(bench, start + i)
         kind = ("peg", "socket")[i % 2]
         shape = ("round", "square", "d_flat", "keyed", "dual")[rng.integers(5)]
         holder, cam = ("right", "left") if kind == "peg" else ("left", "right")
@@ -39,6 +44,8 @@ def run(bench, job):
         width = grasp.SPEC[kind]["width"]
         f1, f2 = RB.FINGERS[holder]
         q[f1], q[f2] = -width / 2, width / 2
+        for n in [f"{s_}_arm_{j}" for s_ in ("right", "left") for j in range(7)]:      # the arms never sit exactly at the look pose
+            q[n] += rng.normal() * arm_noise
         full = np.array([q.get(n, bench.home[k]) for k, n in enumerate(names)], np.float32)[None]
         bench.arm.set_joint_positions(full)
         bench.arm.set_joint_position_targets(full)
@@ -52,9 +59,11 @@ def run(bench, job):
         if rng.random() < 0.5:                                         # either way round about its axis
             R = R @ np.diag([-1.0, -1.0, 1.0])
         pads = T_ee[:3, 3] + tool * RB.PAD
+        T_nom = np.eye(4)
+        T_nom[:3, :3], T_nom[:3, 3] = R, pads - R[:, 2] * grasp.SPEC[kind]["depth"]
         T_part = np.eye(4)
-        T_part[:3, :3] = Rotation.from_rotvec(rng.normal(size=3) / np.sqrt(3) * np.radians(6)).as_matrix() @ R
-        T_part[:3, 3] = pads - T_part[:3, 2] * grasp.SPEC[kind]["depth"] + rng.uniform(-0.004, 0.004, 3)
+        T_part[:3, :3] = Rotation.from_rotvec(rng.normal(size=3) / np.sqrt(3) * np.radians(jit_deg)).as_matrix() @ R
+        T_part[:3, 3] = T_nom[:3, 3] + rng.uniform(-jit_m, jit_m, 3)
         name = f"{shape}_{kind}"
         if name not in views:
             views[name] = RigidPrim("/World/Parts/" + name)
@@ -69,7 +78,7 @@ def run(bench, job):
         if depth.shape != rgb.shape[:2]:
             continue
         T_cam = kin.camera_pose(cam, q_true)
-        np.savez_compressed(out / f"look_{start + i:05d}.npz", rgb=rgb, depth=depth, K=cams[cam].get_intrinsics_matrix(), T_cam=T_cam, T_part=T_part,
+        np.savez_compressed(out / f"look_{start + i:05d}.npz", rgb=rgb, depth=depth, K=cams[cam].get_intrinsics_matrix(), T_cam=T_cam, T_part=T_part, T_nom=T_nom,
                             kind=kind, shape=shape, cam=cam)
         views[name].set_world_poses(np.array([[2.0 + i * 0.0, 2.0, 0.0]], np.float32))          # out of the way for the next sample
     return f"{count} samples in {time.time() - t0:.0f} s -> {out}"

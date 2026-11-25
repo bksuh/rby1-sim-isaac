@@ -15,6 +15,7 @@ from transformers import Sam3Model, Sam3Processor
 
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import hand_net  # noqa: E402
 import part_net  # noqa: E402
 
 MODEL = os.path.join(os.path.dirname(os.path.abspath(__file__)), "models", "part_net.pt")
@@ -35,6 +36,22 @@ def classify(crops):
     return [{"probs": pi.tolist(), "axis": ai.tolist()} for pi, ai in zip(p, a)]
 
 
+HAND = os.path.join(os.path.dirname(os.path.abspath(__file__)), "models", "hand_net.pt")
+_hand = {"mtime": None, "net": None}
+
+
+def hand(crops):
+    """hand_net on look crops (N x 224 x 224 x 3): [{"dp": origin correction in the camera frame [m], "z": mating axis in the camera frame}]; reloaded when the file changes."""
+    mtime = os.path.getmtime(HAND)
+    if _hand["mtime"] != mtime:
+        net = hand_net.model()
+        net.load_state_dict(torch.load(HAND, map_location="cpu")["state"])
+        _hand["net"], _hand["mtime"] = net.cuda().eval(), mtime
+    dp, z = hand_net.predict(_hand["net"], crops)
+    z = z / np.linalg.norm(z, axis=1, keepdims=True)
+    return [{"dp": (a / 1000).tolist(), "z": b.tolist()} for a, b in zip(dp, z)]
+
+
 def main(path):
     dev = "cuda"
     sam = Sam3Model.from_pretrained("facebook/sam3").to(dev).eval()
@@ -49,6 +66,10 @@ def main(path):
                 try:
                     while True:
                         head = json.loads(conn.recv_bytes())
+                        if head.get("op") == "hand":                  # hand_net on look crops
+                            crops = np.frombuffer(conn.recv_bytes(), np.uint8).reshape(head["n"], hand_net.SIZE, hand_net.SIZE, 3)
+                            conn.send_bytes(json.dumps(hand(crops)).encode())
+                            continue
                         if head.get("op") == "classify":              # part_net on crops (N x 128 x 128 x 3)
                             crops = np.frombuffer(conn.recv_bytes(), np.uint8).reshape(head["n"], part_net.SIZE, part_net.SIZE, 3)
                             conn.send_bytes(json.dumps(classify(crops)).encode())

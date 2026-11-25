@@ -12,6 +12,7 @@ import scan
 import shape
 from robot import FINGERS, R_SIDE, WORK, together
 
+HAND_NET = os.path.join(os.path.dirname(os.path.abspath(__file__)), "models", "hand_net.pt")
 MEET = json.load(open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "meet_pose.json")))
 OBSERVER = {"right": "left", "left": "right"}          # the camera that looks at what a hand holds
 ESTIMATES = {}                                          # dev: where we think the parts are when seated (compared with the truth)
@@ -78,9 +79,25 @@ def classify(robot, side, part, log):
     if r is None or r["shape"] is None:
         log(f"{side}: {part} not identified ({'not in view' if r is None else 'mating face not seen'})")
         return None
-    part.held = np.linalg.inv(ik.ee_pose(side, q)) @ r["T"]
+    T = r["T"]
+    if os.path.exists(HAND_NET):                                                # the learned in-hand pose (hand_net): origin and mating axis, the turn about it kept
+        import hand_net
+        import sam_client
+        T_cam = kin.camera_pose(cam, q)
+        h = sam_client.hand([hand_net.crop(robot.obs["rgb"][cam], hand_net.centre_px(robot.obs["K"][cam], T_cam, T, part.kind))])[0]
+        Rc = T_cam[:3, :3]
+        z = Rc @ np.array(h["z"])
+        x = T[:3, 0] - (T[:3, 0] @ z) * z
+        x /= np.linalg.norm(x)
+        T2 = np.eye(4)
+        T2[:3, :3] = np.column_stack([x, np.cross(z, x), z])
+        T2[:3, 3] = T[:3, 3] + Rc @ np.array(h["dp"])
+        log(f"{side}: hand_net moved the {part.kind} {np.linalg.norm(T2[:3, 3] - T[:3, 3]) * 1000:.1f} mm, "
+            f"{np.degrees(np.arccos(np.clip(z @ T[:3, 2], -1, 1))):.1f} deg from the CAD fit")
+        T = T2
+    part.held = np.linalg.inv(ik.ee_pose(side, q)) @ T
     part.looked = True
-    ESTIMATES[part.kind] = r["T"]                                           # dev: compared with the truth when a run stops right after the looks
+    ESTIMATES[part.kind] = T                                           # dev: compared with the truth when a run stops right after the looks
     log(f"{side}: {part.kind} is {r['shape']} (scores {r['scores']})")
     return r["shape"]
 

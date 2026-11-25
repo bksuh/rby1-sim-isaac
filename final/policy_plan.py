@@ -82,6 +82,7 @@ def flow():
                 q = ROBOT.q_est()
                 skills.ESTIMATES["peg"] = ik.ee_pose("right", q) @ pl.held("right").held
                 skills.ESTIMATES["socket"] = ik.ee_pose("left", q) @ pl.held("left").held
+                RESULT["q_enc"], RESULT["off"] = dict(ROBOT.obs["q"]), dict(ROBOT.off)
                 break
             yield from skills.assemble(ROBOT, pl.held("right"), pl.held("left"), log)
             pl.assembled()
@@ -111,6 +112,21 @@ def report(truth, out):
     for label, imgs in skills.SNAPS:
         cv2.imwrite(str(out / f"snap_{label}.png"), cv2.cvtColor(np.hstack([imgs["head"], imgs["left"], imgs["right"]]), cv2.COLOR_RGB2BGR))
     lines = list(RESULT["events"])
+    if "q_enc" in RESULT:                                                     # dev: how far our camera / hand poses are from the true ones at that moment
+        import kin, ik
+        bias = dict(zip(truth["names"], truth["bias"]))
+        q_true = {n: v - bias.get(n, 0.0) for n, v in RESULT["q_enc"].items()}
+        q_est = {n: v - RESULT["off"].get(n, 0.0) for n, v in RESULT["q_enc"].items()}
+        for key in ("head", "left", "right"):
+            A, B = kin.camera_pose(key, q_true), kin.camera_pose(key, q_est)
+            lines.append(f"POSE ERROR camera {key}: {np.linalg.norm(A[:3, 3] - B[:3, 3]) * 1000:.1f} mm, "
+                         f"{np.degrees(np.arccos(np.clip((np.trace(A[:3, :3].T @ B[:3, :3]) - 1) / 2, -1, 1))):.2f} deg")
+        for side in ("left", "right"):
+            A, B = ik.ee_pose(side, q_true), ik.ee_pose(side, q_est)
+            lines.append(f"POSE ERROR hand {side}: {np.linalg.norm(A[:3, 3] - B[:3, 3]) * 1000:.1f} mm")
+        err = {n: np.degrees(RESULT["off"].get(n, 0.0) - bias[n]) for n in kin.ROTARY}
+        lines.append("OFFSET ERROR deg: " + " ".join(f"{n.replace('_arm_', 'A').replace('torso_', 'T').replace('head_', 'H')}:{e:+.2f}" for n, e in err.items()))
+        lines.append("TRUE OFFSET deg:  " + " ".join(f"{n.replace('_arm_', 'A').replace('torso_', 'T').replace('head_', 'H')}:{np.degrees(bias[n]):+.2f}" for n in kin.ROTARY))
     ESTS = {}
     for kind, T in skills.ESTIMATES.items():                                  # estimate vs truth at the end (with STOP_AFTER_INSERT: right after seating)
         name = min((n for n in truth["parts"] if n.endswith(kind)), key=lambda n: np.linalg.norm(np.array(truth["parts"][n]["pos"]) - T[:3, 3]))

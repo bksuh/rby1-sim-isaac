@@ -145,10 +145,15 @@ class Robot:
         rng = np.random.default_rng(seed)
         ranges = {**{f"torso_{i}": 0.10 for i in (1, 2, 3, 4, 5)}, "torso_0": 0.05, "head_0": 0.35, "head_1": 0.20,
                   **{f"{s}_arm_{i}": r for s in ("left", "right") for i, r in enumerate((0.15, 0.15, 0.20, 0.20, 0.25, 0.20, 0.30))}}
+        designed = os.path.join(os.path.dirname(os.path.abspath(__file__)), "calib_poses.json")
+        if os.path.exists(designed):                   # study_calib.py: every wrist camera aimed at a marker (random poses rarely showed the wrists any)
+            targets = [dict(WORK)] + json.load(open(designed))
+        else:
+            targets = [dict(WORK)] + [{n: WORK.get(n, 0.0) + rng.uniform(-r, r) for n, r in ranges.items()} for _ in range(poses)]
+        poses = len(targets) - 1
         self.views = []
-        for k in range(poses + 1):
-            target = dict(WORK) if k == 0 else {n: WORK.get(n, 0.0) + rng.uniform(-r, r) for n, r in ranges.items()}
-            yield from self.move(target, steps=move_steps, settle=settle)
+        for k, target in enumerate(targets):
+            yield from self.move(target, steps=None if os.path.exists(designed) else move_steps, settle=settle)
             q = dict(self.obs["q"])
             pics = []
             for key in ("head", "left", "right"):

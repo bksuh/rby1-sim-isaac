@@ -150,12 +150,13 @@ def train(ds, out, epochs=30, batch=256):
     print("saved", out)
 
 
-def curves(hist, epochs):
+def curves(hist, epochs, titles=("train loss", "val shape accuracy", "val axis error median [deg]", "val axis within 37 deg"), lims=(None, (0, 1), None, (0.8, 1)),
+           name="training"):
     """Learning curves drawn with cv2 after every epoch: into the dashboard's folder when it is open ($RT758_LIVE, shown as a vision step), else /tmp/rt758_dev/train_curve.png."""
     import cv2
     W, H, pad = 900, 300, 40
     img = np.full((H, W, 3), 255, np.uint8)
-    panels = (("train loss", 0, None), ("val shape accuracy", 1, (0, 1)), ("val axis error median [deg]", 2, None), ("val axis within 37 deg", 3, (0.8, 1)))
+    panels = tuple((t, i, l) for i, (t, l) in enumerate(zip(titles, lims)))
     pw = W // len(panels)
     for k, (title, i, lim) in enumerate(panels):
         x0 = k * pw
@@ -171,7 +172,7 @@ def curves(hist, epochs):
         cv2.putText(img, f"{v[-1]:.3f}  ({lo:g}..{hi:.3g})", (x0 + pad, pad - 6), cv2.FONT_HERSHEY_SIMPLEX, 0.38, (90, 90, 90), 1, cv2.LINE_AA)
     cv2.putText(img, f"epoch {len(hist)}/{epochs}", (10, H - 12), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 0, 160), 1, cv2.LINE_AA)
     live = os.environ.get("RT758_LIVE")
-    path = os.path.join(live, "proc_training.jpg") if live else "/tmp/rt758_dev/train_curve.png"
+    path = os.path.join(live, f"proc_{name}.jpg") if live else f"/tmp/rt758_dev/{name}_curve.png"
     tmp = path + ".tmp.png"
     cv2.imwrite(tmp, img)
     os.replace(tmp, path)

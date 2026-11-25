@@ -94,3 +94,12 @@ def classify(crops):
     _conn.send_bytes(json.dumps({"op": "classify", "n": len(crops)}).encode())
     _conn.send_bytes(np.ascontiguousarray(np.stack(crops), np.uint8).tobytes())
     return json.loads(_conn.recv_bytes())
+
+
+def hand(crops):
+    """hand_net on look crops (hand_net.crop): [{"dp" [m], "z"}] in the observing camera's frame."""
+    if _conn is None:
+        instances(np.zeros((8, 8, 3), np.uint8), prompts=())
+    _conn.send_bytes(json.dumps({"op": "hand", "n": len(crops)}).encode())
+    _conn.send_bytes(np.ascontiguousarray(np.stack(crops), np.uint8).tobytes())
+    return json.loads(_conn.recv_bytes())

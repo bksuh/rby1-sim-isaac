@@ -8,7 +8,7 @@ from scipy.optimize import least_squares
 import kin
 
 _DET = None
-PRIOR_SIGMA = np.radians(0.6)      # the offsets are within +-1 degree
+PRIOR_SIGMA = np.radians(2.0)      # weak: with marker views from every camera the data decide; only the parallel torso pitch joints lean on it
 
 
 def detector():
