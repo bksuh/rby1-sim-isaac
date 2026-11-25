@@ -47,7 +47,14 @@ def main():
             break
     wall = time.time() - t0
     print(f"{done} policy steps in {wall:.1f} s wall ({done / wall:.1f} steps/s, sim time {bench.ticks / 120:.1f} s)", flush=True)
-    sim_pipe.send({"__report__": ({"names": list(bench.names), "bias": [float(b) for b in bench.bias]}, args.out)})
+    from isaacsim.core.prims import RigidPrim
+    parts = {}
+    for name in scene.__dict__.get("PARTS", None) or __import__("layout").PARTS:
+        view = RigidPrim("/World/Parts/" + name)
+        view.initialize()
+        pos, quat = view.get_world_poses()
+        parts[name] = {"pos": [float(v) for v in pos[0]], "quat": [float(v) for v in quat[0]]}
+    sim_pipe.send({"__report__": ({"names": list(bench.names), "bias": [float(b) for b in bench.bias], "parts": parts}, args.out)})
     print(sim_pipe.recv(), flush=True)
     worker.terminate()
     app.close()

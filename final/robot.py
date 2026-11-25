@@ -1,0 +1,84 @@
+"""The robot side of the policy as generators: self.obs is the latest observation (set by the policy before every step), each generator yields one command dict per simulation step.
+Commands are encoder targets: the physical target plus the estimated zero offset, plus an integral term on the encoder error (the drive settles short of its target)."""
+import numpy as np
+
+import calib
+import ik
+import kin
+from rig import HOME
+
+KI = 0.12
+R_DOWN = np.array([[0, -1, 0], [1, 0, 0], [0, 0, 1]], float)      # tool (-z of the ee frame) pointing down, fingers closing along the base y axis
+R_SIDE = {"right": R_DOWN, "left": R_DOWN @ np.diag([-1.0, -1.0, 1.0])}       # the mirrored left arm reaches the same grasp turned 180 degrees about the tool axis
+SQ = 0.85
+
+
+def smooth(s):
+    s = min(1.0, max(0.0, s))
+    return s * s * (3 - 2 * s)
+
+
+def pose_with(base, side, pos, R=None, w_rot=1.0):
+    """base posture dict with the `side` arm solved to put the ee at pos (tool down); None when IK fails."""
+    T = np.eye(4)
+    T[:3, :3], T[:3, 3] = (R_SIDE[side] if R is None else R), pos
+    sol = ik.solve(side, T, base, w_rot=w_rot)
+    return None if sol is None else {**base, **sol}
+
+
+def working_posture(arm_targets=((0.40, 0.22, 1.05),)):
+    q = {**{n: 0.0 for n in kin.ROTARY}, **HOME, "torso_1": SQ, "torso_2": -2 * SQ, "torso_3": SQ}      # every joint named: the ones left out keep whatever the last command made them
+    x, y, z = arm_targets[0]
+    for side, sy in (("right", -1), ("left", 1)):
+        q = pose_with(q, side, (x, sy * y, z)) or q
+    return q
+
+
+WORK = working_posture()
+SCAN = working_posture(((0.20, 0.45, 1.12),))                                   # arms out to the sides: nothing between the head camera and the table
+SCAN["head_1"] = float(__import__("os").environ.get("SCAN_PITCH", "0.28"))      # the head looks down at the table (HOME has 0.36 for the upright torso, its head 0.24 m higher)
+
+
+class Robot:
+    def __init__(self):
+        self.obs = None
+        self.off = {n: 0.0 for n in kin.ROTARY}
+        self.views = []
+
+    def q_est(self):
+        return {n: v - self.off.get(n, 0.0) for n, v in self.obs["q"].items()}
+
+    def move(self, target, steps=None, vmax=1.2, settle=20):
+        """Ramp from the current (estimated) joints to `target` (physical values), then hold `settle` steps with the integral action."""
+        q0 = self.q_est()
+        names = list(target)
+        steps = steps or max(15, int(max(abs(target[n] - q0[n]) for n in names) / vmax * 30))
+        integ = {n: 0.0 for n in names}
+        for k in range(steps + settle):
+            a = smooth((k + 1) / steps)
+            goal = {n: q0[n] + a * (target[n] - q0[n]) for n in names}
+            qe = self.q_est()
+            for n in names:
+                integ[n] += KI * (goal[n] - qe[n])
+            yield {n: goal[n] + integ[n] + self.off.get(n, 0.0) for n in names}
+
+    def wait(self, n):
+        for _ in range(n):
+            yield {}
+
+    def calibrate(self, poses=12, seed=5, move_steps=24, settle=8):
+        """Visit `poses` random poses around the working posture, look at the bench markers with the three cameras, fit the joint zero offsets (calib.py)."""
+        rng = np.random.default_rng(seed)
+        ranges = {**{f"torso_{i}": 0.10 for i in (1, 2, 3, 4, 5)}, "torso_0": 0.05, "head_0": 0.35, "head_1": 0.20,
+                  **{f"{s}_arm_{i}": r for s in ("left", "right") for i, r in enumerate((0.15, 0.15, 0.20, 0.20, 0.25, 0.20, 0.30))}}
+        self.views = []
+        for k in range(poses + 1):
+            target = dict(WORK) if k == 0 else {n: WORK.get(n, 0.0) + rng.uniform(-r, r) for n, r in ranges.items()}
+            yield from self.move(target, steps=move_steps, settle=settle)
+            q = dict(self.obs["q"])
+            for key in ("head", "left", "right"):
+                found = calib.detect(self.obs["rgb"][key])
+                if found:
+                    self.views.append((key, self.obs["K"][key], q, found))
+        self.off, before, after = calib.estimate(self.views)
+        yield {}
