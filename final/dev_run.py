@@ -1,6 +1,6 @@
 """Development harness for the final project: the course bench (headless) with the policy in a SPAWNED process (as in the course's _2_scene.py: the policy imports cv2/scipy, which
 crash inside Kit), no GUI clock. The harness knows the injected offsets and part poses and hands them to the policy's report() at the end, for evaluation only.
-  RT758=/home/hyoseok/rt758-assembly /isaac-sim/python.sh -u final/dev_run.py POLICY.py [--seed N] [--steps N] [--out DIR]
+  RT758=/home/hyoseok/rt758-assembly /isaac-sim/python.sh -u final/dev_run.py POLICY.py [--seed N] [--steps N] [--out DIR] [--gui]
 """
 import argparse
 import multiprocessing as mp
@@ -19,6 +19,7 @@ def main():
     ap.add_argument("--seed", type=int, default=1)
     ap.add_argument("--steps", type=int, default=600, help="policy steps (1/30 s of simulation each)")
     ap.add_argument("--out", default="/tmp/rt758_dev")
+    ap.add_argument("--gui", action="store_true", help="open the Isaac Sim window to watch (DISPLAY must be set); slower than headless")
     args = ap.parse_args()
     args.module = str(Path(args.module).resolve())      # before the chdir into the course folder
     sys.path.insert(0, str(ROOT))
@@ -26,7 +27,7 @@ def main():
     os.environ.setdefault("ISAAC_ROOT", "/isaac-sim")
     Path(args.out).mkdir(parents=True, exist_ok=True)
     scene = __import__("_2_scene")
-    app = scene.launch(True)
+    app = scene.launch(not args.gui)
     bench = scene.Bench(app, seed=args.seed)
     ctx = mp.get_context("spawn")
     sim_pipe, team_pipe = ctx.Pipe()
