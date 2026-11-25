@@ -54,6 +54,41 @@ def view(T_ee, M, point, normal):
 
 
 KIND = {"right": "peg", "left": "socket"}
+FACE = {"socket": (0.042, 0.033, 0.039), "peg": (0.036, 0.027, 0.021)}
+
+
+def own_part(T_ee, kind):
+    """Nominal pose of the part a back grasp holds (z along the tool, y along the closing axis)."""
+    tool = -T_ee[:3, 2]
+    T = np.eye(4)
+    T[:3, :3] = np.column_stack([np.cross(T_ee[:3, 0], tool), T_ee[:3, 0], tool])
+    T[:3, 3] = T_ee[:3, 3] + tool * (RB.PAD - grasp.SPEC[kind]["depth"])
+    return T
+
+
+def seen(T_ee_cam_holder, mount, own_kind, partner_T, partner_kind):
+    """(fraction of the partner's mating face hidden behind the camera's own held part, downward slope of the sightline to it) for the camera on T_ee_cam_holder."""
+    import cv2
+    import parts_model as PM
+    Kq = K / 4.0
+    Kq[2, 2] = 1.0
+    T_cam = T_ee_cam_holder @ mount
+    own = own_part(T_ee_cam_holder, own_kind)
+    m_own = np.zeros((120, 160), np.uint8)
+    for c in PM.corners(own_kind):
+        uv = kin.project(Kq, T_cam, c @ own[:3, :3].T + own[:3, 3])
+        if not np.isnan(uv).any():
+            cv2.fillConvexPoly(m_own, cv2.convexHull(uv.astype(np.int32)), 1)
+    a, b, z = FACE[partner_kind]
+    face = np.array([[-a, -b, z], [a, -b, z], [a, b, z], [-a, b, z]]) @ partner_T[:3, :3].T + partner_T[:3, 3]
+    uv = kin.project(Kq, T_cam, face)
+    if np.isnan(uv).any():
+        return 1.0, 1.0
+    m_face = np.zeros((120, 160), np.uint8)
+    cv2.fillConvexPoly(m_face, uv.astype(np.int32), 1)
+    occ = (m_face & m_own).sum() / max(1, m_face.sum())
+    ray = face.mean(0) - T_cam[:3, 3]
+    return float(occ), float(-ray[2] / np.linalg.norm(ray))
 DIR = {"right": np.array([0, 1.0, 0]), "left": np.array([0, -1.0, 0])}        # roughly where each hand's part faces: at the other hand
 
 
@@ -77,7 +112,13 @@ def search(center, F=F):
             T_h = pose(ee_frame(u_h, roll_h), P - u_h * TIP[KIND[holder]])
             d, ang = view(T_h, kin.MOUNTS[holder], F, u_v)
             if d < 200 and ang < 45:
-                cands.append((d + 2 * ang, {viewer: T_v, holder: T_h}, {KIND[holder]: (P, u_h), KIND[viewer]: (F, u_v)}, L, ang))
+                # each camera: is the partner's face hidden behind its own held part, and does it look down at the table behind the partner (a cluttered background)?
+                occ_v, down_v = seen(T_v, kin.MOUNTS[viewer], KIND[viewer], own_part(T_h, KIND[holder]), KIND[holder])
+                occ_h, down_h = seen(T_h, kin.MOUNTS[holder], KIND[holder], own_part(T_v, KIND[viewer]), KIND[viewer])
+                if max(occ_v, occ_h) > 0.05:
+                    continue
+                score = d + 2 * ang + 150 * (max(0.0, down_v - 0.2) + max(0.0, down_h - 0.2))
+                cands.append((score, {viewer: T_v, holder: T_h}, {KIND[holder]: (P, u_h), KIND[viewer]: (F, u_v)}, L, ang))
     cands.sort(key=lambda c: c[0])
     print(f"{len(cands)} candidate pairs where both cameras see the other part; solving the arms from the best")
     q = dict(RB.WORK)

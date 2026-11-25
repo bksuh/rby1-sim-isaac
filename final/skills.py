@@ -229,13 +229,9 @@ def classify(robot, side, part, log):
 def look(robot, held, log):
     """held = {side: part} whose shapes are wanted. The socket reads square-on at the meet pose (right camera), the peg at the second pose (left camera); only the poses
     needed are visited, both hands moving together. Returns {side: shape or None}."""
-    out = {}
-    for pose, side in ((MEET["second_look"], "right"), (MEET, "left")):          # the socket last: the meet pose is next to the insertion pose
-        if side not in held:
-            continue
-        yield from together(*(robot.reach(s, np.array(pose[s]), settle=20, seed=pose["q"]) for s in ("right", "left")))
-        out[side] = classify(robot, side, held[side], log)
-    return out
+    # with the wrist cameras of bracket E one meet pose shows each camera the other hand's mating face square-on (study_meet.py): both parts at once
+    yield from together(*(robot.reach(s, np.array(MEET[s]), settle=20, seed=MEET["q"]) for s in ("right", "left")))
+    return {side: classify(robot, side, part, log) for side, part in held.items()}
 
 
 def put_down(robot, side, part, log):

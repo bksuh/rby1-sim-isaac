@@ -42,15 +42,26 @@ def visible(key, q, min_markers=1, margin=20):
     return n
 
 
+Z_LOW = 0.89        # fingertips and elbow at least this high: parts on the table stand up to 0.864 m (the poses near the table pushed blocks off it)
+_NAMES = [c for _, _, _, c, _, _ in kin.rig.JOINTS]
+ELBOW = {s: kin.Chain(next(n for n in _NAMES if f"{s}_arm_3" in n)) for s in ("left", "right")}
+
+
+def high_enough(side, q):
+    T = ik.ee_pose(side, q)
+    tip = T[:3, 3] - T[:3, 2] * (RB.PAD + 0.025)                   # fingertips: the tool is -z of the ee
+    return tip[2] >= Z_LOW and ELBOW[side].pose(q)[2, 3] >= Z_LOW
+
+
 def candidates(side, q_base, rng):
     """IK solutions of the `side` arm whose wrist camera looks at one of its markers."""
     out = []
-    for m, d, az, el, roll in itertools.product(MARKERS[side], (0.25, 0.32), np.radians(range(0, 360, 60)), np.radians((20, 40)), np.radians((0, 90, 180, 270))):
+    for m, d, az, el, roll in itertools.product(MARKERS[side], (0.35, 0.42), np.radians(range(0, 360, 60)), np.radians((15, 30)), np.radians((0, 90, 180, 270))):
         tgt = np.array(kin.rig.MARKS[m])
         eye = tgt + d * np.array([np.sin(el) * np.cos(az), np.sin(el) * np.sin(az), np.cos(el)])
         T_ee = look_at(eye, tgt, roll) @ np.linalg.inv(kin.MOUNTS[side])
         sol = ik.solve(side, T_ee, q_base)
-        if sol is not None and visible(side, {**q_base, **sol}) >= 1:
+        if sol is not None and visible(side, {**q_base, **sol}) >= 1 and high_enough(side, {**q_base, **sol}):
             out.append(sol)
     rng.shuffle(out)
     return out
@@ -93,10 +104,23 @@ if __name__ == "__main__":
         if views["left"] and views["right"]:
             poses.append({n: float(q[n]) for n in kin.ROTARY})
         print(f"pose {k}: markers seen {views}")
-    # a short path: nearest neighbour from the working posture
+    # a short path: nearest neighbour from the working posture, only through moves that keep both hands high all the way (joint interpolation, 10 samples)
+    def move_ok(a, b):
+        for t in np.linspace(0, 1, 11):
+            qm = {n: a.get(n, 0) + t * (b.get(n, 0) - a.get(n, 0)) for n in kin.ROTARY}
+            if not (high_enough("left", qm) and high_enough("right", qm)):
+                return False
+        return True
     order, cur, left = [], base, list(range(len(poses)))
     while left:
+        ok_next = [j for j in left if move_ok(cur, poses[j])]
+        if not ok_next:
+            print(f"{len(left)} poses dropped: no high path to them")
+            break
+        left_ = left
+        left = ok_next
         i = min(left, key=lambda j: sum(abs(poses[j][n] - cur.get(n, 0)) for n in kin.ROTARY))
+        left = left_
         order.append(poses[i])
         cur = poses[i]
         left.remove(i)
