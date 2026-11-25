@@ -653,7 +653,7 @@ def assemble(robot, peg, sock, log):
     # trunk lean up to 1.0 rad (user: bending is fine as long as it is slow; move() caps the torso speed): with the set turned 25 deg about vertical both grippers
     # come inside the side walls and the set goes all the way down; held straight across, the grippers sat on the walls and the set fell the last 7 cm apart
     ELBOW_MIN, LEAN_MAX = 0.90, 1.0                                           # parts stand up to 0.864 m; trunk lean = torso_1 + torso_2 + torso_3
-    torsos = [(t1, -2 * t1, t3) for t1, t3 in ((0.6, 1.1), (0.7, 1.2), (0.5, 1.15), (0.4, 1.2), (0.3, 1.1), (0.3, 1.3), (0.4, 1.4)) if t3 - t1 <= LEAN_MAX + 1e-6]
+    torsos = [(t1, -2 * t1, t3) for t1, t3 in ((0.6, 1.1), (0.7, 1.2), (0.5, 1.15), (0.4, 1.2), (0.3, 1.1), (0.1, 1.1), (0.2, 1.2), (0.3, 1.3), (0.4, 1.4)) if t3 - t1 <= LEAN_MAX + 1e-6]   # low torso_3 first: it rises while squatting down
     turns = ((135, 25, 0), (180, 25, 0), (135, -25, 0), (180, -25, 0), (90, 25, 0), (90, -25, 0), (45, 25, 0), (45, -25, 0))
     fails, plan, t_plan = {}, None, time.time()
 
@@ -724,13 +724,14 @@ def assemble(robot, peg, sock, log):
         z_need = min(p_[2] for p_ in pts) - BIN_FLOOR
         yield from robot.wait(15)
         base = ik.ee_pose("left", robot.q_est())[2, 3] - ik.ee_pose("left", q_c)[2, 3]
-        went, lag, slow = 0.0, 0.0, False
+        went, lag, slow, why = 0.0, 0.0, False, "contact"
         for _ in range(100):
             q_n = dict(q_c)
             h = 0.01
             q_n.update(torso_1=q_c["torso_1"] + h, torso_2=q_c["torso_2"] - 2 * h, torso_3=q_c["torso_3"] + h)
             dzdh = (ik.ee_pose("left", q_n)[2, 3] - ik.ee_pose("left", q_c)[2, 3]) / h
             if dzdh > -0.05:
+                why = "squat no longer lowers the hands"
                 break
             step = 0.002 if went > z_need - 0.03 else 0.006
             if step == 0.002 and not slow:                                   # the torso lags the quick part by 3-4 cm: let it catch up, new baseline
@@ -739,15 +740,25 @@ def assemble(robot, peg, sock, log):
                 base = ik.ee_pose("left", robot.q_est())[2, 3] - ik.ee_pose("left", q_c)[2, 3]
             h = step / -dzdh
             q_c.update(torso_1=q_c["torso_1"] + h, torso_2=q_c["torso_2"] - 2 * h, torso_3=q_c["torso_3"] + h)
-            if q_c["torso_1"] > ik.LIMITS["torso_1"][1] - 0.05 or q_c["torso_2"] < ik.LIMITS["torso_2"][0] + 0.05:
+            if q_c["torso_1"] > ik.LIMITS["torso_1"][1] - 0.05 or q_c["torso_2"] < ik.LIMITS["torso_2"][0] + 0.05 or q_c["torso_3"] > ik.LIMITS["torso_3"][1] - 0.05:
+                why = "torso at its limit"                                   # seed 2: torso_3 ran out 26 mm short; the hands opened 9 cm up and the peg fell off
+                q_c.update(torso_1=q_c["torso_1"] - h, torso_2=q_c["torso_2"] + 2 * h, torso_3=q_c["torso_3"] - h)
                 break
             for _ in range(8 if slow else 5):
                 yield {n: q_c[n] + robot.off.get(n, 0.0) for n in ("torso_1", "torso_2", "torso_3")}
             went += step
             lag = ik.ee_pose("left", robot.q_est())[2, 3] - ik.ee_pose("left", q_c)[2, 3] - base
-            if step == 0.002 and lag > 0.004:
+            if step == 0.002 and ((lag > 0.004 and went > z_need - 0.01) or lag > 0.012):    # small lags before the expected contact are the torso's, not the floor
                 break
-        log(f"set lowered {went * 1000:.0f} mm by squatting (expected {z_need * 1000:.0f}; hand {lag * 1000:.1f} mm behind when stopped)")
+        if why != "contact" and z_need - went > 0.008:                        # the rest with both arms, straight down
+            rest = z_need - went - 0.004
+            q_a = robot.q_est()
+            T_l, T_r = ik.ee_pose("left", q_a), ik.ee_pose("right", q_a)
+            T_l[2, 3] -= rest
+            T_r[2, 3] -= rest
+            if (yield from robot.line({"left": T_l, "right": T_r}, step=0.002, steps_per=5, settle=15)):
+                went += rest
+        log(f"set lowered {went * 1000:.0f} mm (expected {z_need * 1000:.0f}; stopped: {why}; hand {lag * 1000:.1f} mm behind)")
     snap(robot, "over_bin")
     if os.path.exists("/tmp/rt758_dev/STOP_BEFORE_RELEASE"):
         return True
