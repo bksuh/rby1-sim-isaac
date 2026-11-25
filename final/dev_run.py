@@ -49,14 +49,29 @@ def start_dashboard(live):
     pid.write_text(str(dash.pid))
 
 
-def reset(bench, seed):
+def reset(bench, seed, only=None):
     """Put an open bench into the state a fresh Bench(seed) starts in: the course's restore() re-lays the parts from the rng and homes the robot; the rng is re-seeded first and the
-    offsets drawn after the layout, in Bench.__init__'s order, so the layout and the offsets are those of `seed`."""
+    offsets drawn after the layout, in Bench.__init__'s order, so the layout and the offsets are those of `seed`.
+    only="round" (test runs): every other part is parked far behind the robot, gravity off, so the table holds just that one pair."""
     import numpy as np
+    from isaacsim.core.prims import RigidPrim
+    from layout import PARTS
+    views = {n: RigidPrim("/World/Parts/" + n) for n in PARTS}
+    for v in views.values():
+        v.initialize()
+        v.enable_gravities()
     bench.rng = np.random.default_rng(seed)
     bench.restore()
     amplitudes = [0.0003 if n.startswith("gripper") else np.deg2rad(1.) for n in bench.names]
     bench.bias = bench.rng.uniform(-1., 1., len(bench.names)) * amplitudes
+    if only:
+        for i, n in enumerate(n for n in PARTS if not n.startswith(only + "_")):
+            views[n].disable_gravities()
+            views[n].set_world_poses(np.array([[-3.0, -2.0 + 0.3 * i, 0.5]], np.float32))
+            views[n].set_velocities(np.zeros((1, 6), np.float32))
+        bench.advance(10)
+        for _ in range(6):
+            bench.world.render()
 
 
 def run(bench, module, steps, out):

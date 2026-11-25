@@ -53,6 +53,41 @@ def high_enough(side, q):
     return tip[2] >= Z_LOW and ELBOW[side].pose(q)[2, 3] >= Z_LOW
 
 
+_LINK = {n: kin.Chain(n) for n in ("link_torso_3", "link_torso_5", "link_head_2")}
+for _s in ("left", "right"):
+    for _k in (2, 3, 4):
+        _LINK[f"{_s}{_k}"] = kin.Chain(next(n for n in _NAMES if n == f"link_{_s}_arm_{_k}"))
+R_ARM, R_TRUNK, R_HEAD, MARGIN = 0.055, 0.13, 0.10, 0.02      # capsule radii: the sim has self-collision off, so arms pass through each other and the body
+
+
+def _arm(side, q):
+    """Upper arm, forearm and gripper of one arm as segments (shoulder, elbow, wrist, ee, fingertips)."""
+    T = ik.ee_pose(side, q)
+    pts = [_LINK[f"{side}{k}"].pose(q)[:3, 3] for k in (2, 3, 4)] + [T[:3, 3], T[:3, 3] - T[:3, 2] * (RB.PAD + 0.025)]
+    return list(zip(pts, pts[1:]))
+
+
+def _dist(a, b):
+    """Closest distance of two segments (sampled; ponytail: 11 samples each, ~5 mm resolution on these lengths)."""
+    t = np.linspace(0, 1, 11)[:, None]
+    pa, pb = a[0] + t * (a[1] - a[0]), b[0] + t * (b[1] - b[0])
+    return np.linalg.norm(pa[:, None] - pb[None], axis=2).min()
+
+
+def clear(q, sides=("left", "right")):
+    """No arm touches the other arm, the trunk or the head (the shoulder-elbow link is skipped against the trunk: it starts on it)."""
+    trunk = (_LINK["link_torso_3"].pose(q)[:3, 3], _LINK["link_torso_5"].pose(q)[:3, 3])
+    head = _LINK["link_head_2"].pose(q)[:3, 3]
+    arms = {s: _arm(s, q) for s in sides}
+    for s, segs in arms.items():
+        for seg in segs[1:]:
+            if _dist(seg, trunk) < R_ARM + R_TRUNK + MARGIN or _dist(seg, (head, head)) < R_ARM + R_HEAD + MARGIN:
+                return False
+    if len(arms) == 2:
+        return all(_dist(a, b) >= 2 * R_ARM + MARGIN for a in arms["left"] for b in arms["right"])
+    return True
+
+
 def candidates(side, q_base, rng):
     """IK solutions of the `side` arm whose wrist camera looks at one of its markers."""
     out = []
@@ -61,7 +96,7 @@ def candidates(side, q_base, rng):
         eye = tgt + d * np.array([np.sin(el) * np.cos(az), np.sin(el) * np.sin(az), np.cos(el)])
         T_ee = look_at(eye, tgt, roll) @ np.linalg.inv(kin.MOUNTS[side])
         sol = ik.solve(side, T_ee, q_base)
-        if sol is not None and visible(side, {**q_base, **sol}) >= 1 and high_enough(side, {**q_base, **sol}):
+        if sol is not None and visible(side, {**q_base, **sol}) >= 1 and high_enough(side, {**q_base, **sol}) and clear({**q_base, **sol}, (side,)):
             out.append(sol)
     rng.shuffle(out)
     return out
@@ -88,8 +123,13 @@ if __name__ == "__main__":
     arms = {s: farthest(candidates(s, base, rng), N) for s in ("right", "left")}
     print({s: len(v) for s, v in arms.items()}, "spread arm poses")
     poses = []
-    for k in range(min(len(arms["right"]), len(arms["left"]))):
-        q = {**base, **arms["right"][k], **arms["left"][k]}
+    lefts = list(arms["left"])
+    for k in range(len(arms["right"])):
+        # a left pose that keeps clear of this right pose (the arms passed through each other when paired blindly)
+        j = next((j for j, l in enumerate(lefts) if clear({**base, **arms["right"][k], **l})), None)
+        if j is None:
+            continue
+        q = {**base, **arms["right"][k], **lefts.pop(j)}
         for n in ("torso_0", "torso_4", "torso_5"):
             q[n] = float(rng.uniform(-0.08, 0.08))
         best = None
@@ -101,14 +141,14 @@ if __name__ == "__main__":
         q = best[1]
         # the torso turn may have moved the wrist cameras off their markers: re-solve both arms for the same camera aim
         views = {key: visible(key, q) for key in ("head", "left", "right")}
-        if views["left"] and views["right"]:
+        if views["left"] and views["right"] and clear(q):
             poses.append({n: float(q[n]) for n in kin.ROTARY})
         print(f"pose {k}: markers seen {views}")
     # a short path: nearest neighbour from the working posture, only through moves that keep both hands high all the way (joint interpolation, 10 samples)
     def move_ok(a, b):
         for t in np.linspace(0, 1, 11):
             qm = {n: a.get(n, 0) + t * (b.get(n, 0) - a.get(n, 0)) for n in kin.ROTARY}
-            if not (high_enough("left", qm) and high_enough("right", qm)):
+            if not (high_enough("left", qm) and high_enough("right", qm) and clear(qm)):
                 return False
         return True
     order, cur, left = [], base, list(range(len(poses)))
