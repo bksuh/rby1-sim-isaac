@@ -33,8 +33,11 @@ def pose_with(base, side, pos, R=None, w_rot=1.0):
     return None if sol is None else {**base, **sol}
 
 
-def working_posture(arm_targets=((0.40, 0.22, 1.05),), squat=SQ):
-    q = {**{n: 0.0 for n in kin.ROTARY}, **HOME, "torso_1": squat, "torso_2": -2 * squat, "torso_3": squat}      # every joint named: the ones left out keep whatever the last command made them
+LEAN = 0.2                                       # torso_3 pitched this much further forward: the far third of the zones (x > 0.5) comes into reach (study: 41 -> 53 of 56 grid points)
+
+
+def working_posture(arm_targets=((0.40, 0.22, 1.05),), squat=SQ, lean=LEAN):
+    q = {**{n: 0.0 for n in kin.ROTARY}, **HOME, "torso_1": squat, "torso_2": -2 * squat, "torso_3": squat + lean}      # every joint named: the ones left out keep whatever the last command made them
     x, y, z = arm_targets[0]
     for side, sy in (("right", -1), ("left", 1)):
         q = pose_with(q, side, (x, sy * y, z)) or q
@@ -44,7 +47,7 @@ def working_posture(arm_targets=((0.40, 0.22, 1.05),), squat=SQ):
 WORK = working_posture()
 # scan from the upright torso: the camera 1.44 m up sees both zones whole (65 px margin) and more from above (fewer parts overlapping in the image); squatted, the zone edges
 # fall outside the image. Arms out to the sides, out of the view.
-SCAN = working_posture(((0.05, 0.45, 1.15),), squat=0.0)
+SCAN = working_posture(((0.05, 0.45, 1.15),), squat=0.0, lean=0.0)
 SCAN["head_1"] = float(os.environ.get("SCAN_PITCH", "0.45"))
 
 
