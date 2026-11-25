@@ -11,12 +11,15 @@ ap.add_argument("--seed", type=int, default=1)
 ap.add_argument("--steps", type=int, default=1800)
 ap.add_argument("--calibrate", action="store_true")
 ap.add_argument("--out", default="/tmp/rt758_dev")
+ap.add_argument("--bench", action="store_true", help="MODULE is a bench script: run(bench, job) inside the simulator (datagen.py)")
+ap.add_argument("--arg", action="append", default=[], help="key=value for a bench script (repeatable)")
 args = ap.parse_args()
 jobs = Path(args.out) / "jobs"
 jobs.mkdir(parents=True, exist_ok=True)
 name = time.strftime("%Y%m%d-%H%M%S") + f"-{time.time_ns() % 1000000:06d}"
 tmp = jobs / f".{name}.json"
-tmp.write_text(json.dumps({"module": str(Path(args.module).resolve()), "seed": args.seed, "steps": args.steps, "calibrate": args.calibrate}))
+tmp.write_text(json.dumps({"module": str(Path(args.module).resolve()), "seed": args.seed, "steps": args.steps, "calibrate": args.calibrate,
+                          "type": "bench" if args.bench else "policy", **dict(a.split("=", 1) for a in args.arg)}))
 tmp.rename(jobs / f"{name}.json")
 print(f"submitted {name}; waiting for the simulator...", flush=True)
 result = jobs / f"{name}.txt"

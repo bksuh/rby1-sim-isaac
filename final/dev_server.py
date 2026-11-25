@@ -4,10 +4,12 @@ offsets of that seed) and runs the policy in a fresh process (edited code is pic
   python3 final/dev_job.py final/policy_pair.py --seed 4            (prints the report when the run ends)
 """
 import argparse
+import importlib.util
 import json
 import os
 import sys
 import time
+import traceback
 from pathlib import Path
 
 import dev_run
@@ -19,6 +21,7 @@ def main():
     ap.add_argument("--headless", action="store_true")
     args = ap.parse_args()
     sys.path.insert(0, str(dev_run.ROOT))
+    sys.path.insert(1, str(dev_run.HERE))                # final/ modules (kin, ik, robot) for bench scripts
     os.chdir(dev_run.ROOT)
     os.environ.setdefault("ISAAC_ROOT", "/isaac-sim")
     jobs = Path(args.out) / "jobs"
@@ -42,12 +45,22 @@ def main():
         job = json.loads(job_file.read_text())
         running = job_file.with_suffix(".running")
         job_file.rename(running)
-        print(f"job {job_file.stem}: {Path(job['module']).name} seed {job['seed']} steps {job['steps']}", flush=True)
-        dev_run.prepare(args.out, job["seed"], job.get("calibrate", False))
-        if not args.headless:
-            dev_run.clear_live(live)
-        dev_run.reset(bench, job["seed"])
-        text = dev_run.run(bench, job["module"], job["steps"], args.out)
+        if job.get("type") == "bench":                   # a bench script (e.g. datagen.py): run(bench, job) -> text, the file re-imported every job so edits apply
+            print(f"job {job_file.stem}: bench script {Path(job['module']).name}", flush=True)
+            try:
+                spec = importlib.util.spec_from_file_location("bench_script", job["module"])
+                mod = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(mod)
+                text = str(mod.run(bench, job))
+            except Exception:
+                text = traceback.format_exc()
+        else:
+            print(f"job {job_file.stem}: {Path(job['module']).name} seed {job['seed']} steps {job['steps']}", flush=True)
+            dev_run.prepare(args.out, job["seed"], job.get("calibrate", False))
+            if not args.headless:
+                dev_run.clear_live(live)
+            dev_run.reset(bench, job["seed"])
+            text = dev_run.run(bench, job["module"], job["steps"], args.out)
         print(text, flush=True)
         tmp = jobs / f".{job_file.stem}.txt"
         tmp.write_text(text)

@@ -9,11 +9,13 @@ import numpy as np
 import grasp
 import ik
 import kin
+import sam_client
 import scan
 import shape
 import viz
 from robot import FINGERS, SCAN, WORK, Robot, together
 
+sam_client.start()            # SAM 3 (+ part_net) loads in its own process while the robot moves
 ROBOT = Robot()
 MEET = json.load(open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "meet_pose.json")))
 RESULT = {"events": [], "held": {}, "shapes": {}}
@@ -100,7 +102,8 @@ def flow():
     yield from ROBOT.move(dict(WORK), steps=90, settle=10)
     yield from ROBOT.calibrate(12)
     yield from ROBOT.move(dict(SCAN), steps=60, settle=30)
-    PARTS.extend(scan.scan(ROBOT.obs["rgb"]["head"], ROBOT.obs["K"]["head"], kin.camera_pose("head", ROBOT.q_est())))
+    rgb = ROBOT.obs["rgb"]["head"]
+    PARTS.extend(scan.scan(rgb, ROBOT.obs["K"]["head"], kin.camera_pose("head", ROBOT.q_est()), instances=sam_client.parts(rgb)))
     publish_parts()
     log(f"scan: {sum(p['kind'] == 'peg' for p in PARTS)} pegs, {sum(p['kind'] == 'socket' for p in PARTS)} sockets")
     down = {k: sorted([p for p in PARTS if p["kind"] == k and p["T"][2, 2] < -0.8], key=lambda p: p["T"][0, 3]) for k in ("peg", "socket")}

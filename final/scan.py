@@ -1,14 +1,21 @@
 """Pose of every part from one head-camera image: colour blobs (vision.py), then for each blob the resting face, position and yaw whose projected box silhouette (parts_model.py) overlaps the
 blob best (IoU), searched coarse to fine around a start from the blob's outline put on the plane of the part's top."""
+import os
+
 import cv2
 import numpy as np
 
 import kin
+import part_net
 import parts_model as PM
 import vision
 import viz
 
 TABLE = PM.TABLE
+
+
+def part_net_model():
+    return os.path.join(os.path.dirname(os.path.abspath(__file__)), "models", "part_net.pt")
 
 
 def silhouette(kind, T_part, K, T_cam, shape, roi):
@@ -29,8 +36,11 @@ def iou(a, b):
     return inter / max(1, np.logical_or(a, b).sum())
 
 
-def fit_blob(kind, blob_mask, K, T_cam, faces=None):
-    """Best (score, face, x, y, yaw, T) for one blob (a full-image boolean mask)."""
+def fit_blob(kind, blob_mask, K, T_cam, faces=None, axis=None):
+    """Best (score, face, x, y, yaw, T) for one blob (a full-image boolean mask). `axis` (unit, base frame: the mating axis part_net predicts) keeps only the faces that agree
+    (up / down / a side) and, among the fits, prefers the one whose axis points the same way."""
+    if axis is not None and faces is None:
+        faces = ["up"] if axis[2] > 0.7 else ["down"] if axis[2] < -0.7 else [f for f in PM.FACES if f.startswith("side")]
     ys, xs = np.nonzero(blob_mask)
     pad = 40
     roi = (max(0, xs.min() - pad), max(0, ys.min() - pad), 0, 0)
@@ -62,9 +72,11 @@ def fit_blob(kind, blob_mask, K, T_cam, faces=None):
                         s_ = iou(silhouette(kind, PM.pose(kind, face, *q_), K, T_cam, blob_mask.shape, roi), target)
                         if s_ > s + 1e-4:
                             p, s, improved = q_, s_, True
-            if best is None or s > best[0]:
-                best = (s, face, p[0], p[1], p[2], PM.pose(kind, face, *p))
-    return best
+            T = PM.pose(kind, face, *p)
+            rank = s + (0.5 * float(T[:3, 2] @ axis) if axis is not None else 0.0)
+            if best is None or rank > best[0]:
+                best = (rank, (s, face, p[0], p[1], p[2], T))
+    return best[1]
 
 
 def _full_silhouette(kind, T, K, T_cam, shape):
@@ -83,23 +95,22 @@ def twin(kind, T):
 
 
 def opening_darkness(rgb, T, K, T_cam):
-    """How much darker the middle of the socket's opening face looks than its rim (< ~0.85: the hole is seen), None when that face is turned away from the camera."""
+    """How much of the socket's opening face (84 x 66 top, projected) is clearly darker than the face's median (> ~0.06: the hole is seen; returned as 1 - that fraction so
+    that, as before, small = hole seen), None when that face is turned away from the camera or hardly visible."""
     h = PM.BOXES["socket"][0][1][2]
     n = T[:3, 2]
     c = T[:3, :3] @ np.array([0, 0, h]) + T[:3, 3]
     if np.dot(T_cam[:3, 3] - c, n) <= 0:
         return None
-    def poly(sx, sy):
-        pts = np.array([[a * sx, b * sy, h] for a, b in ((-1, -1), (1, -1), (1, 1), (-1, 1))])
-        return kin.project(K, T_cam, (T[:3, :3] @ pts.T).T + T[:3, 3]).astype(np.int32)
-    v = cv2.cvtColor(rgb, cv2.COLOR_RGB2HSV)[:, :, 2].astype(float)
-    outer, inner = np.zeros(v.shape, np.uint8), np.zeros(v.shape, np.uint8)
-    cv2.fillConvexPoly(outer, poly(0.042, 0.033), 1)
-    cv2.fillConvexPoly(inner, poly(0.016, 0.016), 1)
-    rim = outer.astype(bool) & ~inner.astype(bool)
-    if inner.sum() < 20 or rim.sum() < 20:
+    pts = np.array([[a * 0.042, b * 0.033, h] for a, b in ((-1, -1), (1, -1), (1, 1), (-1, 1))])
+    uv = kin.project(K, T_cam, (T[:3, :3] @ pts.T).T + T[:3, 3])
+    m = np.zeros(rgb.shape[:2], np.uint8)
+    cv2.fillConvexPoly(m, np.round(uv).astype(np.int32), 1)
+    m = cv2.erode(m, np.ones((3, 3), np.uint8)) > 0
+    if m.sum() < 40:
         return None
-    return float(v[inner.astype(bool)].mean() / max(1.0, v[rim].mean()))
+    v = cv2.cvtColor(rgb, cv2.COLOR_RGB2HSV)[:, :, 2]
+    return 1.0 - float((v[m] < 0.8 * np.median(v[m])).mean())
 
 
 def split(blob, rgb, min_area=300):
@@ -117,29 +128,42 @@ def split(blob, rgb, min_area=300):
     return [p for p in pieces if p.sum() >= min_area] or [blob]
 
 
-def scan(rgb, K, T_cam, single_area=None):
-    """[{"kind", "face", "T", "score", "area", "opening": "seen" / "hidden" / None}] of the parts seen. A blob much larger than one part (parts touching) is explained part by
-    part: fit one, take its silhouette away, fit the rest."""
+def scan(rgb, K, T_cam, single_area=None, instances=None):
+    """[{"kind", "face", "T", "score", "area", "opening": "seen" / "hidden" / None}] of the parts seen. `instances` (sam_client.parts: one mask per part) are fitted one by
+    one; without them the colour blobs are used, a blob much larger than one part (parts touching) explained part by part: fit one, take its silhouette away, fit the rest."""
     out = []
-    for kind, mask in vision.masks(rgb).items():
-        n, lab, stats, _ = cv2.connectedComponentsWithStats(mask, connectivity=8)
-        for i in range(1, n):
-            if stats[i, cv2.CC_STAT_AREA] < 300:
-                continue
-            for rest in split(lab == i, rgb):
-              for _ in range(2):                                 # what a piece does not explain is fitted again
+    pieces = [(d["kind"], [d["mask"]], 1) for d in instances] if instances is not None else []
+    preds = [None] * len(pieces)
+    if instances is not None and os.path.exists(part_net_model()):           # part_net on each instance: which part, which way its mating axis points
+        import sam_client
+        preds = sam_client.classify([part_net.crop(rgb, d["mask"]) for d in instances])
+    if instances is None:
+        for kind, mask in vision.masks(rgb).items():
+            n, lab, stats, _ = cv2.connectedComponentsWithStats(mask, connectivity=8)
+            pieces += [(kind, split(lab == i, rgb), 2) for i in range(1, n) if stats[i, cv2.CC_STAT_AREA] >= 300]
+    for (kind, splits, tries), pred in zip(pieces, preds):
+            axis = None if pred is None else T_cam[:3, :3] @ np.array(pred["axis"])
+            for rest in splits:
+              for _ in range(tries):                             # what a piece does not explain is fitted again
                   if rest.sum() < 300:
                       break
-                  sc, face, x, y, yaw, T = fit_blob(kind, rest, K, T_cam)
+                  sc, face, x, y, yaw, T = fit_blob(kind, rest, K, T_cam, axis=axis)
                   sil = _full_silhouette(kind, T, K, T_cam, rest.shape)
                   inside = np.logical_and(sil, rest).sum() / max(1, sil.sum())
                   if inside < 0.6:
                       break
                   d = {"kind": kind, "face": face, "T": T, "score": float(sc), "area": int(rest.sum()), "opening": None}
-                  if kind == "socket":                             # which way the opening looks: the dark hole is seen on a face turned to the camera, or not
+                  if pred is not None:
+                      c = int(np.argmax(pred["probs"]))
+                      d["probs"] = pred["probs"]
+                      if part_net.CLASSES[c].endswith(kind) and pred["probs"][c] > 0.7:     # the mating face is seen: the shape is known already
+                          d["shape"] = part_net.CLASSES[c].rsplit("_", 1)[0]
+                      if kind == "socket" and T[:3, 2] @ axis < 0:
+                          d["T"] = twin(kind, T)
+                  elif kind == "socket":                             # which way the opening looks: the dark hole is seen on a face turned to the camera, or not
                       for cand in (T, twin(kind, T)):
                           dk = opening_darkness(rgb, cand, K, T_cam)
-                          if dk is not None and dk < 0.85:
+                          if dk is not None and dk < 0.94:
                               d["T"], d["opening"] = cand, "seen"
                               break
                       else:

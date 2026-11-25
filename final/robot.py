@@ -33,8 +33,8 @@ def pose_with(base, side, pos, R=None, w_rot=1.0):
     return None if sol is None else {**base, **sol}
 
 
-def working_posture(arm_targets=((0.40, 0.22, 1.05),)):
-    q = {**{n: 0.0 for n in kin.ROTARY}, **HOME, "torso_1": SQ, "torso_2": -2 * SQ, "torso_3": SQ}      # every joint named: the ones left out keep whatever the last command made them
+def working_posture(arm_targets=((0.40, 0.22, 1.05),), squat=SQ):
+    q = {**{n: 0.0 for n in kin.ROTARY}, **HOME, "torso_1": squat, "torso_2": -2 * squat, "torso_3": squat}      # every joint named: the ones left out keep whatever the last command made them
     x, y, z = arm_targets[0]
     for side, sy in (("right", -1), ("left", 1)):
         q = pose_with(q, side, (x, sy * y, z)) or q
@@ -42,8 +42,10 @@ def working_posture(arm_targets=((0.40, 0.22, 1.05),)):
 
 
 WORK = working_posture()
-SCAN = working_posture(((0.20, 0.45, 1.12),))                                   # arms out to the sides: nothing between the head camera and the table
-SCAN["head_1"] = float(__import__("os").environ.get("SCAN_PITCH", "0.28"))      # the head looks down at the table (HOME has 0.36 for the upright torso, its head 0.24 m higher)
+# scan from the upright torso: the camera 1.44 m up sees both zones whole (65 px margin) and more from above (fewer parts overlapping in the image); squatted, the zone edges
+# fall outside the image. Arms out to the sides, out of the view.
+SCAN = working_posture(((0.05, 0.45, 1.15),), squat=0.0)
+SCAN["head_1"] = float(os.environ.get("SCAN_PITCH", "0.45"))
 
 
 class Robot:
