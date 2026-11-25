@@ -1,0 +1,56 @@
+"""Development harness for the final project: the course bench (headless) with the policy in a SPAWNED process (as in the course's _2_scene.py: the policy imports cv2/scipy, which
+crash inside Kit), no GUI clock. The harness knows the injected offsets and part poses and hands them to the policy's report() at the end, for evaluation only.
+  RT758=/home/hyoseok/rt758-assembly /isaac-sim/python.sh -u final/dev_run.py POLICY.py [--seed N] [--steps N] [--out DIR]
+"""
+import argparse
+import multiprocessing as mp
+import os
+import sys
+import time
+from pathlib import Path
+
+ROOT = Path(os.environ.get("RT758", "/home/hyoseok/rt758-assembly")) / "sim"
+HERE = Path(__file__).resolve().parent
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("module")
+    ap.add_argument("--seed", type=int, default=1)
+    ap.add_argument("--steps", type=int, default=600, help="policy steps (1/30 s of simulation each)")
+    ap.add_argument("--out", default="/tmp/rt758_dev")
+    args = ap.parse_args()
+    args.module = str(Path(args.module).resolve())      # before the chdir into the course folder
+    sys.path.insert(0, str(ROOT))
+    os.chdir(ROOT)
+    os.environ.setdefault("ISAAC_ROOT", "/isaac-sim")
+    Path(args.out).mkdir(parents=True, exist_ok=True)
+    scene = __import__("_2_scene")
+    app = scene.launch(True)
+    bench = scene.Bench(app, seed=args.seed)
+    ctx = mp.get_context("spawn")
+    sim_pipe, team_pipe = ctx.Pipe()
+    import dev_worker
+    worker = ctx.Process(target=dev_worker.serve, args=(team_pipe, args.module, str(HERE)), daemon=True)
+    worker.start()
+    team_pipe.close()
+    t0 = time.time()
+    done = 0
+    for done in range(1, args.steps + 1):
+        sim_pipe.send(bench.observe())
+        cmd = sim_pipe.recv()
+        finished = cmd.pop("__done__", False)
+        bench.command(cmd)
+        bench.step()
+        if finished:
+            break
+    wall = time.time() - t0
+    print(f"{done} policy steps in {wall:.1f} s wall ({done / wall:.1f} steps/s, sim time {bench.ticks / 120:.1f} s)", flush=True)
+    sim_pipe.send({"__report__": ({"names": list(bench.names), "bias": [float(b) for b in bench.bias]}, args.out)})
+    print(sim_pipe.recv(), flush=True)
+    worker.terminate()
+    app.close()
+
+
+if __name__ == "__main__":
+    main()
