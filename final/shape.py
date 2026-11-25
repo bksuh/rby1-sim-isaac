@@ -1,6 +1,7 @@
 """Which of the five shapes a held part has: every candidate CAD mesh (course blocks/<shape>_<kind>/body.stl; the pegs share one base, the sockets one body, only the pin / hole
 differs) is rendered at the estimated part pose in the observing camera; its outline and crease edges are compared with the image edges (chamfer distance both ways, at the best
 2-D shift, which absorbs a few mm of in-hand error). The lowest distance wins. The asymmetric shapes are tried at both yaws (the scan cannot tell a box from its 180 degree turn)."""
+import os
 from pathlib import Path
 
 import cv2
@@ -184,6 +185,44 @@ def refine(kind, region, K, T_cam, T0):
     return moved(T0, T_cam, d), s
 
 
+def refine_edges(rgb, K, T_cam, kind, shape_name, T0, region, iters=4):
+    """6-DoF render-and-compare: the full CAD mesh of the known shape (pin / opening included) rendered at the pose, its outline and creases against the image edges near the
+    part (chamfer both ways), coordinate descent on turns about the camera axes and shifts in the camera frame. The pin / opening edges pin down the tilt a box outline cannot.
+    Returns (T, cost)."""
+    tris = mesh(shape_name, kind)
+    size = rgb.shape[:2]
+    near = cv2.dilate(region.astype(np.uint8), np.ones((9, 9), np.uint8)) > 0
+    ys, xs = np.nonzero(near)
+    y0, y1, x0, x1 = ys.min(), ys.max() + 1, xs.min(), xs.max() + 1
+    img_e = (image_edges(rgb) & near)[y0:y1, x0:x1]
+    img_dt = _dt(img_e)
+    iy, ix = np.nonzero(img_e)
+
+    def cost(T):
+        nmap, mask = render(tris, T, K, T_cam, size)
+        me = model_edges(nmap, mask)[y0:y1, x0:x1]
+        my, mx = np.nonzero(me)
+        if len(my) < 20:
+            return 1e9
+        m_dt = _dt(me)
+        return np.minimum(img_dt[my, mx], TAU).mean() + (np.minimum(m_dt[iy, ix], TAU).mean() if len(iy) else TAU)
+
+    d = np.zeros(6)
+    best = cost(T0)
+    for rot, tr in ((np.radians(4), 0.004), (np.radians(2), 0.002), (np.radians(1), 0.001), (np.radians(0.5), 0.0005))[:iters]:
+        improved = True
+        while improved:
+            improved = False
+            for i in range(6):
+                for sign in (1, -1):
+                    d2 = d.copy()
+                    d2[i] += sign * (rot if i < 3 else tr * (3 if i == 5 else 1))
+                    c = cost(moved(T0, T_cam, d2))
+                    if c < best - 1e-3:
+                        d, best, improved = d2, c, True
+    return moved(T0, T_cam, d), best
+
+
 def classify(rgb, K, T_cam, kind, T_part, search=12, name=None):
     """Best shape for the held part at (about) T_part seen in rgb: the pose refined on the colour region first (refine), then every shape's edges against the image edges inside
     the region (chamfer both ways, best shift within +-search px: a small tilt moves the 30 mm pin / the opening against the fitted box). {"shape", "yaw" (0 / pi about the part z), "score", "scores": {shape: best}, "iou", "T": refined pose}."""
@@ -242,7 +281,10 @@ def classify(rgb, K, T_cam, kind, T_part, search=12, name=None):
     z = (np.linalg.inv(T_cam) @ T)[2, 3]
     T_ref = T.copy()
     T_ref[:3, 3] += T_cam[:3, :3] @ np.array([du * z / K[0, 0], dv * z / K[1, 1], 0.0])
-    out = {"shape": s, "yaw": flip, "score": float(c), "scores": scores, "shift": (du, dv), "iou": fit, "T": T_ref}
+    edge_cost = float("nan")
+    if not os.path.exists("/tmp/rt758_dev/NO_EDGE_REFINE"):                       # dev switch for comparisons
+        T_ref, edge_cost = refine_edges(rgb, K, T_cam, kind, s, T_ref, region)      # the shape is known now: its full mesh fixes the tilt
+    out = {"shape": s, "yaw": flip, "score": float(c), "scores": scores, "shift": (du, dv), "iou": fit, "T": T_ref, "edge_cost": float(edge_cost)}
     if kind == "socket":                       # no shadow where the opening should be: we are looking at the back (picked upside down), the shape is unknown
         expected = opening_mask(s, T, K, T_cam, size).sum()
         out["opening_seen"] = float(shadow(rgb, T_part, K, T_cam).sum() / max(1, expected))

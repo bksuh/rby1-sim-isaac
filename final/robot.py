@@ -14,7 +14,8 @@ from rig import HOME
 KI = 0.12
 FINGERS = {"right": ("gripper_finger_r1", "gripper_finger_r2"), "left": ("gripper_finger_l1", "gripper_finger_l2")}
 FINGER_OPEN, FINGER_CLOSED = 0.05, 0.0          # each finger travels 0..50 mm (URDF: r1/l1 in [-0.05, 0] along -x, r2/l2 in [0, 0.05] along +x): about 100 mm between them when open
-PAD = 0.105                                      # [m] from the ee origin to the middle of the finger pads along the tool axis (-z of the ee frame): an estimate, to be checked
+PAD = 0.108                                      # [m] ee origin to the middle of the finger's gripping face along the tool (-z of the ee): URDF joint at 73 mm + EE_FINGER mesh, face 83..133 mm
+FACE = 0.050                                     # [m] length of that face (the fingertip is FACE / 2 beyond PAD)
 R_DOWN = np.array([[0, -1, 0], [1, 0, 0], [0, 0, 1]], float)      # tool (-z of the ee frame) pointing down, fingers closing along the base y axis
 R_SIDE = {"right": R_DOWN, "left": R_DOWN @ np.diag([-1.0, -1.0, 1.0])}       # the mirrored left arm reaches the same grasp turned 180 degrees about the tool axis
 SQ = 0.85

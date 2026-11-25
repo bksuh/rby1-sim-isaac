@@ -77,6 +77,12 @@ def flow():
             unseen = {s: pl.held(s) for s in ("right", "left") if not getattr(pl.held(s), "looked", False)}
             if unseen:                                                  # shape known from the scan, but its turn about the axis (0 / 180) and in-hand pose need a look
                 yield from skills.look(ROBOT, unseen, log)
+            if os.path.exists("/tmp/rt758_dev/STOP_AFTER_LOOK"):
+                import ik
+                q = ROBOT.q_est()
+                skills.ESTIMATES["peg"] = ik.ee_pose("right", q) @ pl.held("right").held
+                skills.ESTIMATES["socket"] = ik.ee_pose("left", q) @ pl.held("left").held
+                break
             yield from skills.assemble(ROBOT, pl.held("right"), pl.held("left"), log)
             pl.assembled()
             if os.path.exists("/tmp/rt758_dev/STOP_AFTER_INSERT") or os.path.exists("/tmp/rt758_dev/STOP_BEFORE_INSERT"):

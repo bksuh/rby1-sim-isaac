@@ -78,6 +78,7 @@ def classify(robot, side, part, log):
         return None
     part.held = np.linalg.inv(ik.ee_pose(side, q)) @ r["T"]
     part.looked = True
+    ESTIMATES[part.kind] = r["T"]                                           # dev: compared with the truth when a run stops right after the looks
     log(f"{side}: {part.kind} is {r['shape']} (scores {r['scores']})")
     return r["shape"]
 

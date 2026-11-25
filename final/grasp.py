@@ -5,13 +5,15 @@ import numpy as np
 import robot as RB
 
 # per kind: the grasp width axis in the part frame (the narrower pair of side faces) and how far below the back face the pads hold
-SPEC = {"peg": {"axis": np.array([0.0, 1.0, 0.0]), "width": 0.054, "depth": 0.010},       # the 72 x 54 x 21 base, pads in the middle of its thickness
-        "socket": {"axis": np.array([0.0, 1.0, 0.0]), "width": 0.066, "depth": 0.015}}    # the 84 x 66 x 39 body, pads 15 mm in from the back
+# depth: pad centre from the back face. The gripping face is 50 mm long, so the fingertip reaches depth + 25 mm: it must stop short of the mating face, or it hits the partner when
+# the peg base comes flush (peg: tip 1 mm inside the 21 mm plate, the face covers the whole plate; socket: tip 2 mm short of its 39 mm face)
+SPEC = {"peg": {"axis": np.array([0.0, 1.0, 0.0]), "width": 0.054, "depth": -0.005},
+        "socket": {"axis": np.array([0.0, 1.0, 0.0]), "width": 0.066, "depth": 0.012}}
 
 
 AXES = {"x": np.array([1.0, 0.0, 0.0]), "y": np.array([0.0, 1.0, 0.0])}
 WIDTH = {"peg": {"x": 0.072, "y": 0.054}, "socket": {"x": 0.084, "y": 0.066}}      # across the side faces (the fingers open to ~100 mm)
-TOP_PADS = {"peg": 0.0105, "socket": 0.027}       # face-up top grasp: pads at this height in the part frame (the peg's plate under its pin; the socket 12 mm below its top)
+TOP_PADS = {"peg": 0.028, "socket": 0.029}        # face-up top grasp: pad centre height above the table: the fingertip (25 mm lower) stays 3-4 mm above it
 MID = {"peg": 0.0105, "socket": 0.0195}           # part on its side: pads across the middle of the plate / body
 
 
