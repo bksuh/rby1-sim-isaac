@@ -74,6 +74,43 @@ class Robot:
                 integ[n] += KI * (goal[n] - qe[n])
             yield {n: goal[n] + integ[n] + self.off.get(n, 0.0) for n in names}
 
+    def path(self, waypoints, steps_per=6, settle=15):
+        """Through a list of joint dicts (e.g. IK of points along a straight line), piecewise linear, same integral action as move(); the first point starts from where the
+        joints are now."""
+        names = list(waypoints[0])
+        q0 = self.q_est()
+        pts = [{n: q0[n] for n in names}] + [{n: w[n] for n in names} for w in waypoints]
+        integ = {n: 0.0 for n in names}
+        total = steps_per * (len(pts) - 1)
+        for k in range(total + settle):
+            s = min(1.0, (k + 1) / total) * (len(pts) - 1)
+            i = min(int(s), len(pts) - 2)
+            a = s - i
+            goal = {n: pts[i][n] + a * (pts[i + 1][n] - pts[i][n]) for n in names}
+            qe = self.q_est()
+            for n in names:
+                integ[n] += KI * (goal[n] - qe[n])
+            yield {n: goal[n] + integ[n] + self.off.get(n, 0.0) for n in names}
+
+    def line(self, targets, step=0.005, steps_per=4, settle=15, base=None):
+        """Every hand in `targets` ({side: 4x4}) along a straight line (positions interpolated, orientations held at the targets'), together: IK of a point every `step` m,
+        each seeded by the previous one. Returns False when a point does not solve (nothing moved)."""
+        q = {**self.q_est(), **(base or {})}
+        start = {s: ik.ee_pose(s, q) for s in targets}
+        n = max(1, int(max(np.linalg.norm(T[:3, 3] - start[s][:3, 3]) for s, T in targets.items()) / step))
+        wps = []
+        for k in range(1, n + 1):
+            for s, T in targets.items():
+                Tk = T.copy()
+                Tk[:3, 3] = start[s][:3, 3] + (T[:3, 3] - start[s][:3, 3]) * k / n
+                sol = ik.solve(s, Tk, q)
+                if sol is None:
+                    return False
+                q = {**q, **sol}
+            wps.append({n_: q[n_] for s in targets for n_ in ik.ARM[s]})
+        yield from self.path(wps, steps_per=steps_per, settle=settle)
+        return True
+
     def grip(self, side, opening, steps=25):
         """Fingers of `side` to `opening` (0 closed .. 0.05 per finger, in metres); closing onto a part leaves them pressing (the drive caps the force at 28 N)."""
         a, b = FINGERS[side]
