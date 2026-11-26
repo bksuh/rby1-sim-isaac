@@ -62,7 +62,7 @@ class Robot:
     def q_est(self):
         return {n: v - self.off.get(n, 0.0) for n, v in self.obs["q"].items()}
 
-    def move(self, target, steps=None, vmax=2.0, settle=10):
+    def move(self, target, steps=None, vmax=1.3, settle=10):           # average; the smooth ramp peaks ~1.5x: arms are limited to 2.09 rad/s (URDF)
         """Ramp from the current (estimated) joints to `target` (physical values), then hold `settle` steps with the integral action."""
         q0 = self.q_est()
         names = list(target)
@@ -85,11 +85,18 @@ class Robot:
         q0 = self.q_est()
         pts = [{n: q0[n] for n in names}] + [{n: w[n] for n in names} for w in waypoints]
         integ = {n: 0.0 for n in names}
-        total = steps_per * (len(pts) - 1)
+        # each segment gets at least steps_per ticks, more if a joint would go faster than 1.9 rad/s (arm limit 2.09; torso 0.8): an IK flip of the wrist between two waypoints
+        # used to be crossed in a few ticks (480-690 deg/s jerks)
+        seg = [max(steps_per, int(np.ceil(max(abs(b[n] - a[n]) / ((0.8 if n.startswith("torso") else 1.9) / 30) for n in names))))
+               for a, b in zip(pts, pts[1:])]
+        ends = np.cumsum(seg)
+        total = int(ends[-1])
         for k in range(total + settle):
-            s = min(1.0, (k + 1) / total) * (len(pts) - 1)
-            i = min(int(s), len(pts) - 2)
-            a = s - i
+            kk = min(k + 1, total)
+            i = int(np.searchsorted(ends, kk))
+            i = min(i, len(seg) - 1)
+            start = ends[i] - seg[i]
+            a = (kk - start) / seg[i]
             goal = {n: pts[i][n] + a * (pts[i + 1][n] - pts[i][n]) for n in names}
             qe = self.q_est()
             for n in names:

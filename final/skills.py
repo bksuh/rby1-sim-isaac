@@ -32,6 +32,7 @@ BIN = {"right": (0.70, -0.07, 1.00), "left": (0.70, 0.07, 1.00)}       # above t
 Z_SAFE = 1.03                   # [m] ee height for travelling with the tool down: fingertips ~13 cm lower, 4 cm over the tallest resting part (a socket on its side, 84 mm)
 
 
+HAND_OF = {"peg": "right", "socket": "left"}
 SLOW_ZONE = 0.03                # [m] the last stretch before a grasp / set-down goes slowly; everything before it fast
 
 
@@ -250,7 +251,15 @@ def look(robot, held, log):
 
 
 def put_down(robot, side, part, log):
-    """The part back where it was picked (its grasp pose), fingers open, hand up."""
+    """The part back where it was picked (its grasp pose), fingers open, hand up. A regrasped part (no back-grasp pose on the table) goes back face-up: handed back to the
+    other hand's top grasp, set down where that hand took it."""
+    if getattr(part, "T_grasp", None) is None and getattr(part, "held_top", None) is not None:
+        other = "left" if side == "right" else "right"
+        if (yield from handover_back(robot, side, other, part, part.held, log)):
+            yield from robot.move({n: WORK[n] for n in ik.ARM[side]}, settle=3)
+            yield from put_down_top(robot, other, part, log)
+            yield from robot.move({n: WORK[n] for n in ik.ARM[other]}, settle=3)
+        return True
     T_pre = part.T_grasp.copy()
     T_pre[2, 3] += 0.10
     T_place = part.T_grasp.copy()
@@ -432,6 +441,52 @@ def place_face_down(robot, side, part, spot, log):
         return True
     log(f"{side}: cannot set {part} down at {spot}")
     return False
+
+
+# central strip both hands reach from above (top_reach study: the cross hand reaches only |y| <= ~0.12 of the other zone)
+HANDOFF_SPOTS = {"peg": [(0.38, -0.08), (0.33, -0.08), (0.43, -0.08), (0.36, -0.12), (0.31, -0.12)],
+                 "socket": [(0.38, 0.08), (0.33, 0.08), (0.43, 0.08), (0.36, 0.12), (0.31, 0.12)]}
+
+
+def top_reachable(side, part):
+    """`side` can take `part` (lying face-up) from above."""
+    for T_grasp in grasp.top_grasp(part.kind, part.T)[0]:
+        T_pre = T_grasp.copy()
+        T_pre[2, 3] += 0.08
+        pre = ik.solve(side, T_pre, dict(WORK))
+        if pre is not None and ik.solve(side, T_grasp, {**WORK, **pre}) is not None:
+            return True
+    return False
+
+
+def regrasp(robot, part, parts, log):
+    """A face-up part ends in its own hand with a back grasp (as if it had lain face-down): the OTHER hand takes it from above and hands it over (the receiver grasps
+    its back). If the other hand cannot reach it, its own hand first moves it, still face-up (stable), to a free spot in the central strip. Returns True when held."""
+    own = HAND_OF[part.kind]
+    other = "left" if own == "right" else "right"
+    if not top_reachable(other, part):
+        spot = next(((x, y) for x, y in HANDOFF_SPOTS[part.kind]
+                     if all(np.hypot(q.T[0, 3] - x, q.T[1, 3] - y) > 0.10 for q in parts if q is not part and q.where == "table" and q.T is not None)), None)
+        if spot is None or not (yield from top_pick(robot, own, part, log)):
+            log(f"{part}: no free spot to bring it within the {other} hand's reach")
+            return False
+        T_part = part.T.copy()
+        T_part[:2, 3] = spot
+        T_ee = T_part @ np.linalg.inv(part.held)
+        T_ee[2, 3] += 0.004
+        yield from approach(robot, own, T_ee)
+        yield from robot.grip(own, 0.05, steps=15)
+        yield from lift(robot, own, 0.10)
+        part.T = T_part
+        log(f"{own}: {part} moved face-up to ({spot[0]:.2f}, {spot[1]:+.2f}) for the {other} hand")
+        yield from robot.move({n: WORK[n] for n in ik.ARM[own]}, settle=3)
+    if not (yield from top_pick(robot, other, part, log)):
+        return False
+    if not (yield from handover(robot, other, part, log)):
+        yield from put_down_top(robot, other, part, log)
+        return False
+    part.T_grasp = None                                             # not from a back grasp on the table: put_down sets it face-up again (put_down_top)
+    return True
 
 
 def flip(robot, part, parts, log):

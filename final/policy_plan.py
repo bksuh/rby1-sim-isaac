@@ -32,7 +32,9 @@ def to_planner(found):
             k = 0 if d["kind"] == "peg" else 5
             pr = np.array(d["probs"][k:k + 5])
             probs = pr / pr.sum()
-        p = PL.Part(len(parts), d["kind"], T=d["T"], probs=probs, graspable=bool(d["T"][2, 2] < -0.8))
+        up = bool(d["T"][2, 2] > 0.8)                                     # face-up: taken by a regrasp (top grasp + handover)
+        p = PL.Part(len(parts), d["kind"], T=d["T"], probs=probs, graspable=bool(d["T"][2, 2] < -0.8) or up)
+        p.face_up = up
         parts.append(p)
     return parts
 
@@ -63,8 +65,15 @@ def flow():
             break
         if a[0] == "pick":
             sides = list(a[1])
-            oks = yield from together(*(skills.pick(ROBOT, s, a[1][s], log) for s in sides))
-            for s, ok in zip(sides, oks):
+            ups = [s for s in sides if getattr(a[1][s], "face_up", False)]
+            for s in ups:                                                # a regrasp needs both hands: alone, before the plain picks
+                ok = yield from skills.regrasp(ROBOT, a[1][s], parts, log)
+                pl.picked(s, a[1][s], bool(ok))
+                if ok:
+                    a[1][s].face_up = False
+            rest = [s for s in sides if s not in ups]
+            oks = yield from together(*(skills.pick(ROBOT, s, a[1][s], log) for s in rest))
+            for s, ok in zip(rest, oks):
                 pl.picked(s, a[1][s], bool(ok))
         elif a[0] == "look":
             got = yield from skills.look(ROBOT, {s: pl.held(s) for s in a[1]}, log)
