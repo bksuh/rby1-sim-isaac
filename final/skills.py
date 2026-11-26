@@ -728,14 +728,6 @@ def assemble(robot, peg, sock, log):
     ESTIMATES["peg"], ESTIMATES["socket"] = ik.ee_pose("right", q) @ peg.held, ik.ee_pose("left", q) @ sock.held
     if os.path.exists("/tmp/rt758_dev/STOP_AFTER_INSERT") or os.path.exists("/tmp/rt758_dev/STOP_BEFORE_INSERT"):
         return True
-    # cradle: the peg is in, so the peg hand stops gripping and only cradles it: fingers loosened to 1.5 mm clear of the plate on each side (the user's idea).
-    # Fully open, the peg pivoted out of the loose hole and fell within 0.2 s (its short pin cannot carry it); gripped, the pads dragged it out at release.
-    log("soft hold: the peg hand eases its grip to ~4.5 N")
-    yield from robot.grip("right", grasp.SPEC["peg"]["width"] / 2 - 0.001, steps=15)     # soft: ~4.5 N a finger (1 mm in) instead of ~67 N (15 mm in)
-    yield from robot.wait(10)
-    T_ee_r = ik.ee_pose("right", robot.q_est())
-    log(f"cradle: closing axis {np.round(T_ee_r[:3, 0], 2)} (vertical carries the plate)")
-    snap(robot, "cradle_on")
     # bin placement, both hands on the set (one hand alone let the peg slide out of the tilted socket, and reached the bin only over its near wall):
     # carried with the trunk leant at most 0.5 rad (arms reaching out, the set turned about its joint) to a point 13-19 cm over the bin floor, then set down by
     # squatting straight down (trunk angle kept) until the floor holds it; both hands open slowly and back off
@@ -796,7 +788,7 @@ def assemble(robot, peg, sock, log):
             tool = -ik.ee_pose(sd, qq)[:3, 2]
             for f in fs:
                 o = finger_chain[f].pose(qq)[:3, 3]
-                low_finger = min(low_finger, o[2], (o + tool * 0.06)[2])
+                low_finger = min(low_finger, o[2], (o + tool * 0.10)[2])        # 10 cm: with 6 cm the descent still met something 13-15 mm before the set touched
         return low_set < low_finger - 0.025                                  # 2.5 cm: with 1 cm the floor was still met ~14 mm early (the finger pads reach further)
 
     # stored carries: the grasps are centred and the insertion pose repeats, so the arms start the carry from nearly the same joints every time: a plan found once
@@ -829,9 +821,23 @@ def assemble(robot, peg, sock, log):
             plan, near = (wps, release_e, turn_e, (t1, t2, t3)), [e]
             log(f"carry: stored decision reused ({key}, turn {turn_e}, torso {tuple(round(v, 2) for v in (t1, t2, t3))}) in {time.time() - t_plan:.2f} s")
             break
-    for release in ([] if plan else [(x, 0.0, z) for z in (0.92, 0.95) for x in (0.68, 0.70, 0.66)]):
+    for release in ([] if plan else [(x, 0.0, z) for z in (0.90, 0.92, 0.95) for x in (0.68, 0.70, 0.66)]):     # lowest reachable first (0.86 / 0.88 never solved)
         for turn in turns:
             for t1, t2, t3 in torsos:
+                # the end first (one IK and every check there): most candidates fail at the end, and building their 20-waypoint path first cost up to 4 min
+                qe = {**q0, "torso_1": t1, "torso_2": t2, "torso_3": t3}
+                Ge = turned(turn, np.array(release))
+                se_l = ik.solve("left", Ge @ T_l, qe)
+                se_r = ik.solve("right", Ge @ T_r, {**qe, **se_l}) if se_l is not None else None
+                if se_r is None:
+                    fails["end ik"] = fails.get("end ik", 0) + 1
+                    continue
+                qe.update(se_l)
+                qe.update(se_r)
+                if (min(elbows[sd].pose(qe)[2, 3] for sd in elbows) < ELBOW_MIN or not hands_inside(qe) or not set_lowest(qe)
+                        or not (over_walls(qe, "left") and over_walls(qe, "right"))):
+                    fails["end checks"] = fails.get("end checks", 0) + 1
+                    continue
                 above = np.array([release[0], release[1], max(1.05, joint[2])])
                 stops = [joint + (above - joint) * a for a in np.linspace(0, 1, 16)[1:]] + [above + (np.array(release) - above) * a for a in np.linspace(0, 1, 6)[1:]]
                 wps, qq, ok = [], dict(q0), True
@@ -881,7 +887,7 @@ def assemble(robot, peg, sock, log):
         log(f"bin not reachable with the set (plans failed: {fails}): letting go where it is")
     else:
         yield from robot.path(plan[0], steps_per=8, settle=20)
-        log(f"carried the set to {plan[1]} turned {plan[2]} (trunk lean {sum(plan[3]):.2f} rad; planned in {time.time() - t_plan:.1f} s)")
+        log(f"carried the set to {plan[1]} turned {plan[2]} (trunk lean {sum(plan[3]):.2f} rad; planned in {time.time() - t_plan:.1f} s; rejected on the way: {fails})")
         # set down: squat straight down (torso_1 + torso_2 + torso_3 kept), quick to 3 cm over the expected contact, then 2 mm a step until the hands stop following
         q_c = robot.q_est()
         T_e = ik.ee_pose("left", q_c)

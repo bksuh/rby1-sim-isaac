@@ -40,12 +40,14 @@ def solve(side, T, q, margin=0.05, iters=120, w_rot=1.0, tol=(5e-4, np.radians(0
     hi = np.array([LIMITS[n][1] for n in names]) - margin
     x = np.clip([q.get(n, 0.0) for n in names], lo, hi)
     full = dict(q)
-    for _ in range(iters):
+    for it in range(iters):
         full.update(zip(names, x))
         P = EE[side].pose(full)
         e = np.r_[T[:3, 3] - P[:3, 3], w_rot * rotvec(T[:3, :3] @ P[:3, :3].T)]
         if np.linalg.norm(e[:3]) < tol[0] and np.linalg.norm(e[3:]) < tol[1] * max(w_rot, 1e-9) + (1e9 if w_rot == 0 else 0):
             return dict(zip(names, x))
+        if it == 40 and np.linalg.norm(e[:3]) > 0.03:                 # still 3 cm off after 40 steps: out of reach (saves the other 80 on hopeless targets)
+            return None
         J = np.zeros((6, 7))
         for i, n in enumerate(names):
             d = dict(full)
