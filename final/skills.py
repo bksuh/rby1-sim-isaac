@@ -775,6 +775,10 @@ def assemble(robot, peg, sock, log):
             lag = ik.ee_pose("left", robot.q_est())[2, 3] - ik.ee_pose("left", q_c)[2, 3] - base
             if step == 0.002 and ((lag > 0.004 and went > z_need - 0.01) or lag > 0.012):    # small lags before the expected contact are the torso's, not the floor
                 break
+            qa = robot.q_est()
+            if max(abs(qa[n] - q_c[n]) for n in ("torso_1", "torso_2", "torso_3")) > np.radians(3.0):
+                why = "torso held up (the set rests on something)"            # do not keep lowering a target the body cannot follow
+                break
         if why != "contact" and z_need - went > 0.008:                        # the rest with both arms, straight down
             rest = z_need - went - 0.004
             q_a = robot.q_est()
@@ -786,6 +790,11 @@ def assemble(robot, peg, sock, log):
             else:
                 why += f"; the arms could not lower the last {rest * 1000:.0f} mm"
         log(f"set lowered {went * 1000:.0f} mm (expected {z_need * 1000:.0f}; stopped: {why}; hand {lag * 1000:.1f} mm behind)")
+        # the torso target back to where the torso really is: left ahead of it (the set held the body up), the torso dropped 15 deg at 250 deg/s the moment the
+        # hands let go (the slump seen at every set-down)
+        qa = robot.q_est()
+        for _ in range(15):
+            yield {n: qa[n] + robot.off.get(n, 0.0) for n in ("torso_1", "torso_2", "torso_3")}
     snap(robot, "over_bin")
     if os.path.exists("/tmp/rt758_dev/STOP_BEFORE_RELEASE"):
         return True
