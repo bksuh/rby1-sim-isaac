@@ -597,6 +597,18 @@ RELEASE = np.array([0.68, 0.0, 0.86])   # the joint's centre when both hands let
 CARRY_LEAN = 0.6                        # torso lean for the bin (the hands keep their grip on the set while only the torso moves: both move as one)
 
 
+CARRY_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "carry_paths.json")
+
+
+def _carry_store(key=None, entries=None):
+    """The stored carry plans {insertion key: [{q0, wps, release, turn, torso}]}; with key / entries: replace that key's list and write the file."""
+    data = json.load(open(CARRY_FILE)) if os.path.exists(CARRY_FILE) else {}
+    if key is not None:
+        data[key] = entries
+        json.dump(data, open(CARRY_FILE, "w"))
+    return data
+
+
 def assembly(centre, yaw, roll, gap):
     """(T_socket, T_peg): coaxial, the socket opening facing -y turned by yaw, its x turned by roll about the axis; the peg x along the socket x (keys, flats and dual pins line
     up), its plate `gap` m off the socket face (0 = seated)."""
@@ -716,6 +728,14 @@ def assemble(robot, peg, sock, log):
     ESTIMATES["peg"], ESTIMATES["socket"] = ik.ee_pose("right", q) @ peg.held, ik.ee_pose("left", q) @ sock.held
     if os.path.exists("/tmp/rt758_dev/STOP_AFTER_INSERT") or os.path.exists("/tmp/rt758_dev/STOP_BEFORE_INSERT"):
         return True
+    # cradle: the peg is in, so the peg hand stops gripping and only cradles it: fingers loosened to 1.5 mm clear of the plate on each side (the user's idea).
+    # Fully open, the peg pivoted out of the loose hole and fell within 0.2 s (its short pin cannot carry it); gripped, the pads dragged it out at release.
+    log("soft hold: the peg hand eases its grip to ~4.5 N")
+    yield from robot.grip("right", grasp.SPEC["peg"]["width"] / 2 - 0.001, steps=15)     # soft: ~4.5 N a finger (1 mm in) instead of ~67 N (15 mm in)
+    yield from robot.wait(10)
+    T_ee_r = ik.ee_pose("right", robot.q_est())
+    log(f"cradle: closing axis {np.round(T_ee_r[:3, 0], 2)} (vertical carries the plate)")
+    snap(robot, "cradle_on")
     # bin placement, both hands on the set (one hand alone let the peg slide out of the tilted socket, and reached the bin only over its near wall):
     # carried with the trunk leant at most 0.5 rad (arms reaching out, the set turned about its joint) to a point 13-19 cm over the bin floor, then set down by
     # squatting straight down (trunk angle kept) until the floor holds it; both hands open slowly and back off
@@ -779,7 +799,37 @@ def assemble(robot, peg, sock, log):
                 low_finger = min(low_finger, o[2], (o + tool * 0.06)[2])
         return low_set < low_finger - 0.025                                  # 2.5 cm: with 1 cm the floor was still met ~14 mm early (the finger pads reach further)
 
-    for release in [(x, 0.0, z) for z in (0.92, 0.95) for x in (0.68, 0.70, 0.66)]:
+    # stored carries: the grasps are centred and the insertion pose repeats, so the arms start the carry from nearly the same joints every time: a plan found once
+    # (here or offline, carry_prefill.py) is replayed instead of searched again (the search took up to 74 s)
+    names_c = ik.ARM["left"] + ik.ARM["right"] + ["torso_1", "torso_2", "torso_3"]
+    key = f"{c[0]:.2f},{c[1]:.2f},{c[2]:.2f}|{np.degrees(yaw):.0f}|{np.degrees(roll):.0f}"
+    stored = _carry_store().get(key, [])
+    near = []
+    # the stored decisions (where to, how turned, which torso) re-solved for these hands, each IK seeded with the stored joints of that waypoint (a few iterations):
+    # replaying the joints themselves would pull the set apart (the two hands are tied through it and the grasp differs by mm / the wrist by 180 deg)
+    for e in sorted(stored, key=lambda e: max(abs(e["q0"][n] - q0[n]) for n in names_c)):
+        release_e, turn_e, (t1, t2, t3) = tuple(e["release"]), tuple(e["turn"]), e["torso"]
+        above = np.array([release_e[0], release_e[1], max(1.05, joint[2])])
+        stops = [joint + (above - joint) * a for a in np.linspace(0, 1, 16)[1:]] + [above + (np.array(release_e) - above) * a for a in np.linspace(0, 1, 6)[1:]]
+        wps, qq = [], dict(q0)
+        for k, (pt, w_e) in enumerate(zip(stops, e["wps"])):
+            a = min(1.0, (k + 1) / 15)
+            qq.update(torso_1=q0["torso_1"] + a * (t1 - q0["torso_1"]), torso_2=q0["torso_2"] + a * (t2 - q0["torso_2"]), torso_3=q0["torso_3"] + a * (t3 - q0["torso_3"]))
+            G = turned(tuple(a * v for v in turn_e), pt)
+            seed_e = {**qq, **{n: w_e[n] for n in ik.ARM["left"] + ik.ARM["right"]}} if max(abs(e["q0"][n] - q0[n]) for n in names_c) < np.radians(10) else qq
+            sl = ik.solve("left", G @ T_l, seed_e)
+            sr = ik.solve("right", G @ T_r, {**seed_e, **sl}) if sl is not None else None
+            if sr is None or min(elbows[sd].pose({**qq, **sl, **sr})[2, 3] for sd in elbows) < ELBOW_MIN:
+                wps = None
+                break
+            qq.update(sl)
+            qq.update(sr)
+            wps.append({nm: qq[nm] for nm in names_c})
+        if wps:
+            plan, near = (wps, release_e, turn_e, (t1, t2, t3)), [e]
+            log(f"carry: stored decision reused ({key}, turn {turn_e}, torso {tuple(round(v, 2) for v in (t1, t2, t3))}) in {time.time() - t_plan:.2f} s")
+            break
+    for release in ([] if plan else [(x, 0.0, z) for z in (0.92, 0.95) for x in (0.68, 0.70, 0.66)]):
         for turn in turns:
             for t1, t2, t3 in torsos:
                 above = np.array([release[0], release[1], max(1.05, joint[2])])
@@ -823,6 +873,10 @@ def assemble(robot, peg, sock, log):
                 break
         if plan:
             break
+    if plan and not near:                                              # found by the search: keep it for next time
+        stored.append({"q0": {n: float(q0[n]) for n in names_c}, "wps": [{n: float(v) for n, v in w.items()} for w in plan[0]], "release": list(plan[1]),
+                       "turn": list(plan[2]), "torso": [float(v) for v in plan[3]]})
+        _carry_store(key, stored)
     if not plan:
         log(f"bin not reachable with the set (plans failed: {fails}): letting go where it is")
     else:
@@ -890,21 +944,21 @@ def assemble(robot, peg, sock, log):
     snap(robot, "over_bin")
     if os.path.exists("/tmp/rt758_dev/STOP_BEFORE_RELEASE"):
         return True
-    log("release: fingers opening")
-    yield from together(robot.grip("left", 0.05, steps=40), robot.grip("right", 0.05, steps=40))      # slowly: a snap open kicked the set
-    yield from robot.wait(20)
+    log("release: socket hand opening, cradle stays")
+    yield from robot.grip("left", 0.05, steps=40)                         # slowly: a snap open kicked the set
+    yield from robot.wait(15)
     snap(robot, "release_open")
-    log("release: fingers open, hands going up")
-    # straight up out of the bin first, then back: backing off along the axis dragged the parts ~5 mm apart (the pads grip)
+    # the cradle opens wide and backs away along the axis (nothing to drag: it never gripped), then both hands straight up out of the bin
+    yield from robot.grip("right", 0.05, steps=20)
+    T_r3 = ik.ee_pose("right", robot.q_est())
+    T_r3[:3, 3] += T_r3[:3, 2] * 0.06
+    yield from robot.line({"right": T_r3}, step=0.003, steps_per=2, settle=4)
+    log("release: cradle backed off, hands going up")
     T_l3, T_r3 = ik.ee_pose("left", robot.q_est()), ik.ee_pose("right", robot.q_est())
     T_l3[:3, 3] += [0, 0, 0.20]
     T_r3[:3, 3] += [0, 0, 0.20]
-    yield from robot.line({"left": T_l3, "right": T_r3}, step=0.003, steps_per=3, settle=5)
+    yield from robot.line({"left": T_l3, "right": T_r3}, step=0.006, steps_per=2, settle=5)
     snap(robot, "release_up")
-    log("release: hands up, backing off")
-    T_l3[:3, 3] += T_l3[:3, 2] * 0.06
-    T_r3[:3, 3] += T_r3[:3, 2] * 0.06
-    yield from robot.line({"left": T_l3, "right": T_r3}, step=0.01, steps_per=3, settle=5)
     log("release: going home")
     # home with the fingers still open (closing them on the way back hit the set and flung it), fingers last
     yield from robot.move({n: v for n, v in WORK.items() if not n.startswith("gripper")}, steps=60, settle=5)
