@@ -32,29 +32,42 @@ BIN = {"right": (0.70, -0.07, 1.00), "left": (0.70, 0.07, 1.00)}       # above t
 Z_SAFE = 1.03                   # [m] ee height for travelling with the tool down: fingertips ~13 cm lower, 4 cm over the tallest resting part (a socket on its side, 84 mm)
 
 
-def approach(robot, side, T, seed=None, settle=10):
+SLOW_ZONE = 0.03                # [m] the last stretch before a grasp / set-down goes slowly; everything before it fast
+
+
+def descend(robot, side, T, settle=8):
+    """Straight down to T: fast (30 cm/s) to SLOW_ZONE above it, then slowly (3 cm/s) the rest, so the fingers arrive gently and on target."""
+    T_mid = T.copy()
+    T_mid[2, 3] += SLOW_ZONE
+    if ik.ee_pose(side, robot.q_est())[2, 3] > T_mid[2, 3] + 0.005:
+        if (yield from robot.line({side: T_mid}, step=0.02, steps_per=2, settle=2)) is False:
+            return False
+    return (yield from robot.line({side: T}, step=0.002, steps_per=2, settle=settle))
+
+
+def approach(robot, side, T, seed=None, settle=8):
     """To T without sweeping over the table low: up to the safe height first (straight), across at that height, then straight down to T."""
     q = robot.q_est()
     T_now = ik.ee_pose(side, q)
     if T_now[2, 3] < Z_SAFE - 0.01:
         T_up = T_now.copy()
         T_up[2, 3] = Z_SAFE
-        yield from robot.line({side: T_up}, step=0.01, steps_per=3, settle=3)
+        yield from robot.line({side: T_up}, step=0.02, steps_per=2, settle=2)
     T_above = T.copy()
     T_above[2, 3] = max(T[2, 3], Z_SAFE)
-    ok = yield from robot.reach(side, T_above, settle=5, seed=seed)
+    ok = yield from robot.reach(side, T_above, settle=3, seed=seed)
     if ok is False:
         return False
     if T_above[2, 3] - T[2, 3] > 0.005:
-        ok = yield from robot.line({side: T}, step=0.01, steps_per=3, settle=settle)
+        ok = yield from descend(robot, side, T, settle=settle)
     return ok is not False
 
 
-def lift(robot, side, dz=0.12, steps_per=4):
+def lift(robot, side, dz=0.12):
     """Straight up by dz (a held part does not swing into its neighbours)."""
     T = ik.ee_pose(side, robot.q_est())
     T[2, 3] += dz
-    yield from robot.line({side: T}, step=0.01, steps_per=steps_per, settle=5)
+    yield from robot.line({side: T}, step=0.015, steps_per=2, settle=3)          # 22 cm/s: the grip holds (team finger force)
 
 
 def gap(robot, side):
@@ -66,7 +79,7 @@ def gap(robot, side):
 SQUEEZE = 0.015                 # [m] each finger aims this far inside the part's face: ~67 N (team finger drive capped at 80 N, scene.py on branch team-grip)
 
 
-def close_on(robot, side, width, steps=40):
+def close_on(robot, side, width, steps=25):
     """Close centred: each finger aims at width / 2 - SQUEEZE from the hand's centre (not at 0). The finger that touches first pushes the part towards the middle until the
     other one meets it, so the part always ends centred between the fingers (repeatable in-hand pose), then both press with the squeeze."""
     yield from robot.grip(side, max(0.0, width / 2 - SQUEEZE), steps=steps)
@@ -149,8 +162,8 @@ def pick(robot, side, part, log):
                 break
         if seed is None:
             continue
-        yield from together(robot.grip(side, 0.045, steps=10), approach(robot, side, T_pre, seed=seed))
-        yield from robot.line({side: T_grasp}, step=0.005, steps_per=4, settle=15)
+        yield from together(robot.grip(side, 0.045, steps=10), approach(robot, side, T_pre, seed=seed, settle=2))
+        yield from descend(robot, side, T_grasp, settle=8)
         yield from close_on(robot, side, grasp.SPEC[kind]["width"])
         a, b = FINGERS[side]
         log(f"{side}: closed on {part}: part {-(robot.obs['q'][a] + robot.obs['q'][b]) / 2 * 1000:+.1f} mm off the fingers' middle, gap {gap(robot, side) * 1000:.1f} mm")

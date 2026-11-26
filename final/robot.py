@@ -62,12 +62,12 @@ class Robot:
     def q_est(self):
         return {n: v - self.off.get(n, 0.0) for n, v in self.obs["q"].items()}
 
-    def move(self, target, steps=None, vmax=1.2, settle=20):
+    def move(self, target, steps=None, vmax=2.0, settle=10):
         """Ramp from the current (estimated) joints to `target` (physical values), then hold `settle` steps with the integral action."""
         q0 = self.q_est()
         names = list(target)
         # never faster than vmax (torso: 0.6 rad/s): a fixed `steps` used to squat the torso 1.7 rad in 1.5 s, and the body visibly slammed down (traced at 420-520 deg/s)
-        need = int(max(abs(target[n] - q0[n]) / (0.6 if n.startswith("torso") else vmax) for n in names) * 30)
+        need = int(max(abs(target[n] - q0[n]) / (0.8 if n.startswith("torso") else vmax) for n in names) * 30)
         steps = max(steps or 15, need)
         integ = {n: 0.0 for n in names}
         for k in range(steps + settle):
@@ -96,7 +96,7 @@ class Robot:
                 integ[n] = float(np.clip(integ[n] + KI * (goal[n] - qe[n]), -I_MAX, I_MAX))
             yield {n: goal[n] + integ[n] + self.off.get(n, 0.0) for n in names}
 
-    def line(self, targets, step=0.005, steps_per=4, settle=15, base=None):
+    def line(self, targets, step=0.01, steps_per=3, settle=8, base=None):
         """Every hand in `targets` ({side: 4x4}) along a straight line (positions interpolated, orientations held at the targets'), together: IK of a point every `step` m,
         each seeded by the previous one. Returns False when a point does not solve (nothing moved)."""
         q = {**self.q_est(), **(base or {})}
@@ -121,7 +121,7 @@ class Robot:
         for _ in range(steps):
             yield {a: -opening, b: opening}
 
-    def reach(self, side, T, steps=None, settle=20, w_rot=1.0, seed=None):
+    def reach(self, side, T, steps=None, settle=10, w_rot=1.0, seed=None):
         """The ee frame of `side` to the 4x4 pose T (IK from the current estimated joints, or from `seed` joints when given, then a joint move). Returns False (StopIteration
         value) when IK fails."""
         sol = ik.solve(side, T, {**self.q_est(), **(seed or {})}, w_rot=w_rot)
