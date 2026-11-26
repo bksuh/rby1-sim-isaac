@@ -53,12 +53,12 @@ def run(bench, job):
         Rs = T_sock[:3, :3]
         pads = T_sock[:3, 3] + Rs[:, 2] * 0.0195
         cands = []
-        for tool_ax, close_ax, axis_name in ((1, 0, "x"), (0, 1, "y")):
+        for tool_ax, close_ax, axis_name in ((0, 1, "y"), (1, 0, "x")):          # closing on the 66 mm faces first
             for sgn in (1.0, -1.0):
                 cands.append(grasp._ee(Rs[:, close_ax], sgn * Rs[:, tool_ax], pads, 0.0))
         axis = None
         for ci, Tg in enumerate(cands):
-            axis = "x" if ci < 2 else "y"
+            axis = "y" if ci < 2 else "x"
             T_up = ik.ee_pose("right", qq)
             T_up[2, 3] += 0.10
             up = ik.solve("right", T_up, qq)
@@ -122,19 +122,29 @@ def run(bench, job):
         go(g, 40)
         d1 = dist()
         w = grasp.WIDTH["socket"][axis]
-        q[fr1], q[fr2] = -(w / 2 - 0.006), w / 2 - 0.006                # 2. closes on the socket's side faces
+        q[fr1], q[fr2] = -(w / 2 - 0.015), w / 2 - 0.015                # 2. closes on the socket's side faces, as firmly as a normal grasp
         cmd(q)
         bench.advance(40)
+        (ps_a,), _ = views["socket"].get_world_poses()
+        gap_r = (bench.arm.get_joint_positions()[0][names.index(fr2)] - bench.arm.get_joint_positions()[0][names.index(fr1)]) * 1000
         q[fl1], q[fl2] = -0.05, 0.05                                   # 3. socket hand opens and drops away
         cmd(q)
         bench.advance(30)
-        T_l = ik.ee_pose("left", q)
-        T_l[2, 3] -= 0.06
-        sl2 = ik.solve("left", T_l, q, w_rot=0.0)
-        if sl2:
-            go(sl2, 30)
+        # straight back along its own axis (away from the socket's bottom), orientation held: position-only IK let the wrist twist and the fingers swept the
+        # socket up out of the other hand (keyed: +4.5 cm)
+        T_l0 = ik.ee_pose("left", q)
+        for k in range(1, 9):
+            Tk = T_l0.copy()
+            Tk[:3, 3] += T_l0[:3, 2] * 0.01 * k                         # +z of the ee = back along its tool
+            sk = ik.solve("left", Tk, q)
+            if sk is None:
+                break
+            go(sk, 6)
+        (ps_b,), _ = views["socket"].get_world_poses()
         go({n: RB.WORK[n] for n in ik.ARM["left"]}, 80)
         d2 = dist()
+        (ps_c,), _ = views["socket"].get_world_poses()
+        out.append(f"  debug: right fingers gap {gap_r:.0f} mm (socket {w * 1000:.0f}); socket z before left opens {ps_a[2]:.3f}, after it opened+dropped {ps_b[2]:.3f}, after left went home {ps_c[2]:.3f}")
         # 4. the peg hand alone: over the slot, down until the socket is 5 mm over the bin floor, open, up
         T_now = ik.ee_pose("right", q)
         (ps,), _ = views["socket"].get_world_poses()
@@ -161,8 +171,37 @@ def run(bench, job):
         if not so:
             out.append(f"slot {slot}: not reachable with the set (after the regrasp: {d1:.0f} -> {d2:.0f} mm)")
             continue
-        go(so, 150)
-        go(sd, 90)
+        # a slow straight carry: 20 waypoints from where the set is to 15 cm over the slot (position and turn interpolated, torso eased in), then 10 down
+        T0 = ik.ee_pose("right", q)
+        T_hi = ik.ee_pose("right", {**q, **so})
+        t_from = (q["torso_1"], q["torso_2"], q["torso_3"])
+        t_to = (so["torso_1"], so["torso_2"], so["torso_3"])
+        from scipy.spatial.transform import Slerp
+        sl_ = Slerp([0, 1], Rotation.from_matrix([T0[:3, :3], T_hi[:3, :3]]))
+        wq, ok_path = dict(q), True
+        for k in range(1, 21):
+            a = k / 20
+            Tk = np.eye(4)
+            Tk[:3, :3] = sl_(a).as_matrix()
+            Tk[:3, 3] = T0[:3, 3] + a * (T_hi[:3, 3] - T0[:3, 3]) + np.array([0, 0, 0.06 * np.sin(np.pi * a)])     # a little arc up
+            wq.update(torso_1=t_from[0] + a * (t_to[0] - t_from[0]), torso_2=t_from[1] + a * (t_to[1] - t_from[1]), torso_3=t_from[2] + a * (t_to[2] - t_from[2]))
+            sk = ik.solve("right", Tk, wq)
+            if sk is None:
+                ok_path = False
+                break
+            wq.update(sk)
+            go({n: wq[n] for n in ik.ARM["right"] + ["torso_1", "torso_2", "torso_3"]}, 10)
+        if not ok_path:
+            go(so, 150)
+        T_lo = ik.ee_pose("right", {**q, **sd})
+        T_a = ik.ee_pose("right", q)
+        for k in range(1, 11):
+            Tk = T_a.copy()
+            Tk[:3, 3] = T_a[:3, 3] + k / 10 * (T_lo[:3, 3] - T_a[:3, 3])
+            sk = ik.solve("right", Tk, q)
+            if sk is None:
+                break
+            go(sk, 9)
         q[fr1], q[fr2] = -0.05, 0.05
         cmd(q)
         bench.advance(40)
@@ -179,7 +218,7 @@ def run(bench, job):
         d = np.linalg.norm(np.asarray(pp) - np.asarray(ps))
         inbin = 0.60 < ps[0] < 0.81 and abs(ps[1]) < 0.17 and ps[2] < 0.9
         joined = abs(d - 0.060) < 0.006 and zs @ zp < -0.97
-        out.append(f"slot {slot}: {'set down' if sd else 'not lowered'}; peg hand let go {d1:.0f} mm, after the regrasp {d2:.0f} mm, end: socket {np.round(np.asarray(ps), 3)}, "
+        out.append(f"slot {slot}: {'straight carry' if ok_path else 'joint-space carry'}; peg hand let go {d1:.0f} mm, after the regrasp {d2:.0f} mm, end: socket {np.round(np.asarray(ps), 3)}, "
                    f"{d * 1000:.0f} mm, axes {zs @ zp:+.2f} -> {'JOINED IN BIN' if inbin and joined else 'no'}")
     cmd({n: RB.WORK.get(n, bench.home[k]) for k, n in enumerate(names)})
     bench.advance(120)
