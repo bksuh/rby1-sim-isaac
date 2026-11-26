@@ -1,6 +1,7 @@
 """RT758 mission control: status bar (attempt clock against the 120 s budget, plan step, sets done), the three cameras (left wrist | head | right wrist) with every part's 6D
 pose drawn in (CAD wireframe + xyz axes) and the calibration markers while calibrating, the vision step running now, a top view of the bench, the part table and the events.
-It only reads the folder the policy writes (final/viz.py); dev_run.py starts it with --gui.
+It reads the folder the policy writes (final/viz.py); dev_run.py starts it with --gui. The control bar submits runs to the open simulator (final/dev_job.py:
+seed, test mode, one pair or all five, Start / Calibrate + run / Next seed / Restart / Stop).
   DISPLAY=:1 /usr/bin/python3 final/dashboard.py /tmp/rt758_dev/live          (--shot out.png: render once off screen and exit)
 """
 import json
@@ -33,7 +34,17 @@ QProgressBar::chunk { background: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0
 QPlainTextEdit, QTableWidget { background: #0d131a; border: none; color: #b8c7d6; selection-background-color: #1f3a52; }
 QHeaderView::section { background: #16202b; color: #5fd3ff; border: none; padding: 4px; font-weight: bold; }
 QTableWidget { gridline-color: #1a2531; }
+QPushButton { background: #16202b; border: 1px solid #23344a; border-radius: 4px; padding: 5px 14px; color: #e8f4ff; font-weight: bold; }
+QPushButton:hover { background: #1f3a52; }
+QPushButton:disabled { color: #3d5266; }
+QPushButton#go { border-color: #12d8a5; color: #12d8a5; }
+QPushButton#stop { border-color: #ff6b6b; color: #ff6b6b; }
+QPushButton#go:disabled, QPushButton#stop:disabled { border-color: #23344a; color: #3d5266; }
+QSpinBox, QComboBox { background: #0d131a; border: 1px solid #23344a; border-radius: 4px; padding: 3px 6px; color: #e8f4ff; }
+QCheckBox { color: #c9d4df; }
 """
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))            # the repo: final/dev_job.py submits runs to the open simulator
+OUT = "/tmp/rt758_dev"
 
 
 def to_px(x, y):
@@ -157,6 +168,7 @@ class Dashboard(QtWidgets.QWidget):
         clock.addWidget(self.budget)
         hb.addLayout(clock)
         root.addWidget(bar)
+        root.addWidget(self.controls())
         # cameras: left wrist | head | right wrist
         cams = QtWidgets.QHBoxLayout()
         cams.setSpacing(8)
@@ -186,6 +198,95 @@ class Dashboard(QtWidgets.QWidget):
         root.addLayout(low, 4)
         self.timer = QtCore.QTimer(self, timeout=self.poll)
         self.timer.start(100)
+
+    # ---- run controls: runs go to the open simulator through final/dev_job.py; Stop drops <out>/ABORT, which dev_run checks every step
+    def controls(self):
+        f = QtWidgets.QFrame(objectName="panel")
+        hb = QtWidgets.QHBoxLayout(f)
+        hb.setContentsMargins(12, 4, 12, 4)
+        self.policy = QtWidgets.QComboBox()
+        self.policy.addItems(sorted(n for n in os.listdir(os.path.join(ROOT, "final")) if n.startswith("policy") and n.endswith(".py")))
+        self.policy.setCurrentText("policy_plan.py")
+        self.seed = QtWidgets.QSpinBox(minimum=0, maximum=9999, value=1)
+        self.test = QtWidgets.QCheckBox("test mode (no offsets, no calibration)", checked=True)
+        self.only = QtWidgets.QComboBox()
+        self.only.addItems(["all 5 pairs", "round", "square", "d_flat", "keyed", "dual"])
+        for label, w in (("POLICY", self.policy), ("SEED", self.seed), ("PAIRS", self.only)):
+            hb.addWidget(QtWidgets.QLabel(label, objectName="key"))
+            hb.addWidget(w)
+        hb.addWidget(self.test)
+        hb.addSpacing(12)
+        self.b_start = QtWidgets.QPushButton("▶ START", objectName="go", clicked=lambda: self.start())
+        self.b_calib = QtWidgets.QPushButton("CALIBRATE + RUN", clicked=lambda: self.start(calibrate=True))
+        self.b_next = QtWidgets.QPushButton("NEXT SEED ▶", clicked=self.next_seed)
+        self.b_restart = QtWidgets.QPushButton("↻ RESTART", clicked=self.restart)
+        self.b_stop = QtWidgets.QPushButton("■ STOP", objectName="stop", clicked=self.stop)
+        for b in (self.b_start, self.b_calib, self.b_next, self.b_restart, self.b_stop):
+            hb.addWidget(b)
+        hb.addSpacing(12)
+        self.job_status = QtWidgets.QLabel("idle", objectName="sub")
+        self.job_status.setTextInteractionFlags(QtCore.Qt.TextSelectableByMouse)
+        hb.addWidget(self.job_status, 1)
+        self.proc_job, self.job_args, self.restart_after = None, None, False
+        self.buttons()
+        return f
+
+    def buttons(self):
+        busy = self.proc_job is not None
+        for b in (self.b_start, self.b_calib, self.b_next):
+            b.setEnabled(not busy)
+        self.b_stop.setEnabled(busy)
+        self.b_restart.setEnabled(busy or self.job_args is not None)
+
+    def start(self, calibrate=False, args=None):
+        if self.proc_job is not None:
+            return
+        if args is None:
+            args = [os.path.join(ROOT, "final", "dev_job.py"), os.path.join(ROOT, "final", self.policy.currentText()), "--seed", str(self.seed.value()), "--steps", "3600"]
+            if calibrate:
+                args.append("--calibrate")                     # a real attempt: hidden offsets on, fitted from the markers
+            elif self.test.isChecked():
+                args.append("--test")
+            if self.only.currentIndex() > 0:
+                args += ["--only", self.only.currentText()]
+        self.job_args = args
+        p = QtCore.QProcess(self)
+        p.setWorkingDirectory(ROOT)
+        p.setProcessChannelMode(QtCore.QProcess.MergedChannels)
+        p.finished.connect(self.job_done)
+        p.start("/usr/bin/python3", args)
+        self.proc_job = p
+        self.job_status.setText("running: " + " ".join(a for a in args[2:] if a != "--steps" and a != "3600"))
+        self.buttons()
+
+    def job_done(self, *_):
+        out = bytes(self.proc_job.readAllStandardOutput()).decode(errors="replace")
+        self.proc_job = None
+        sets = [ln.split(":", 1)[1].strip() for ln in out.splitlines() if ln.startswith("SET ")]
+        done = sum("COMPLETED" in ln for ln in sets)
+        finished = next((ln.split("finished:", 1)[1].strip() for ln in out.splitlines() if "finished:" in ln), "")
+        self.job_status.setText(f"finished: {done} set(s) completed  {finished}  |  " + ("  /  ".join(sets) if sets else "no set in the bin"))
+        self.job_status.setToolTip(out[-4000:])
+        self.buttons()
+        if self.restart_after:
+            self.restart_after = False
+            self.start(args=self.job_args)
+
+    def stop(self):
+        if self.proc_job is not None:
+            open(os.path.join(OUT, "ABORT"), "w").close()      # the run ends within half a second of sim time; dev_job then prints its report
+            self.job_status.setText("stopping ...")
+
+    def restart(self):
+        if self.proc_job is not None:
+            self.restart_after = True
+            self.stop()
+        elif self.job_args is not None:
+            self.start(args=self.job_args)
+
+    def next_seed(self):
+        self.seed.setValue(self.seed.value() + 1)
+        self.start()
 
     def changed(self, name):
         path = os.path.join(self.folder, name)

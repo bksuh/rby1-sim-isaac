@@ -18,6 +18,7 @@ def prepare(out, seed, calibrate=False, test=False):
     """Environment the policy process inherits: offsets cached per seed (the scene draws them from the seed), the seed for dev file names.
     test=True: the hidden offsets are zero (reset) and the policy skips calibration (RT758_NO_CALIB)."""
     Path(out).mkdir(parents=True, exist_ok=True)
+    (Path(out) / "ABORT").unlink(missing_ok=True)               # a Stop pressed while nothing ran must not end this run
     cache = Path(out) / f"offsets_seed{seed}.json"
     if calibrate:
         cache.unlink(missing_ok=True)
@@ -120,6 +121,8 @@ def run(bench, module, steps, out):
             bench.command(cmd)
             tgt.update({k: float(v) for k, v in cmd.items()})
             bench.step()
+            if finished or (done % 15 == 0 and (Path(out) / "ABORT").exists()):    # dashboard Stop: end the run here (the report still comes)
+                finished = True
             trace.append((bench.ticks / 120, [tgt[n] for n in names], bench.arm.get_joint_positions()[0] + bench.bias,
                           [pv.get_world_poses()[0][0] for pv in part_views.values()]))
             if finished:
