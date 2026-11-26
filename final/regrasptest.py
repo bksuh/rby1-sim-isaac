@@ -118,8 +118,21 @@ def run(bench, job):
         bench.advance(40)
         if up:
             go(up, 30)
-        go(pre, 40)
-        go(g, 40)
+        # upright with the hand below, the socket slides down in the grip until its bottom rests on the finger roots (83 mm from the wrist): aim the side grasp
+        # at that height (aimed at the planned one it closed around the peg plate instead: 63-75 mm gaps)
+        T_lw = ik.ee_pose("left", q)
+        tool_l = -T_lw[:3, 2]
+        T_sock_now = G @ T_s
+        bottom_settled = T_lw[:3, 3] + tool_l * 0.083
+        shift = (bottom_settled - T_sock_now[:3, 3]) @ T_sock_now[:3, 2]
+        Tg2, Tpre2 = Tg.copy(), Tg.copy()
+        Tg2[:3, 3] += T_sock_now[:3, 2] * shift
+        Tpre2[:3, 3] = Tg2[:3, 3] + Tg2[:3, 2] * 0.08
+        pre2 = ik.solve("right", Tpre2, {**q, **pre}) or pre
+        g2 = ik.solve("right", Tg2, {**q, **pre2}) or g
+        out.append(f"  socket settled {shift * 1000:+.0f} mm along its axis; side grasp {'re-aimed' if g2 is not g else 'NOT re-aimed (no IK)'}")
+        go(pre2, 40)
+        go(g2, 40)
         d1 = dist()
         w = grasp.WIDTH["socket"][axis]
         q[fr1], q[fr2] = -(w / 2 - 0.015), w / 2 - 0.015                # 2. closes on the socket's side faces, as firmly as a normal grasp
