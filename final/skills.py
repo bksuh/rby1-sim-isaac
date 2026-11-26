@@ -184,12 +184,36 @@ def pick(robot, side, part, log):
     return False
 
 
+def _yolo_shape(rgb, K, T_cam, kind, T_part, min_conf=0.5):
+    """(shape, confidence) of the detection of this kind nearest to where the part should be in the image, or None."""
+    import sam_client
+    uv = kin.project(K, T_cam, (T_part @ np.array([0, 0, 0.02, 1.0]))[:3][None])[0]
+    best = None
+    for d in sam_client.shape(rgb):
+        k, sh = d["cls"].split("_", 1)
+        if k != kind or d["conf"] < min_conf:
+            continue
+        x0, y0, x1, y1 = d["box"]
+        dist = np.hypot((x0 + x1) / 2 - uv[0], (y0 + y1) / 2 - uv[1])
+        if dist < 150 and (best is None or dist < best[0]):
+            best = (dist, sh, d["conf"])
+    return None if best is None else best[1:]
+
+
 def classify(robot, side, part, log):
     """Shape of the part `side` holds, from the other hand's camera; None when not identified. Refines the part's pose in the hand."""
     cam, q = OBSERVER[side], robot.q_est()
     np.savez(f"/tmp/rt758_dev/look_{part.kind}.npz", rgb=robot.obs["rgb"][cam], K=robot.obs["K"][cam], T_cam=kin.camera_pose(cam, q),
              T_part=ik.ee_pose(side, q) @ part.held)                         # dev: the last look's input, for offline checks
     r = shape.classify(robot.obs["rgb"][cam], robot.obs["K"][cam], kin.camera_pose(cam, q), part.kind, ik.ee_pose(side, q) @ part.held, name=f"shape_{part.kind}")
+    # the shape from the YOLO26 detector (98 % on held parts vs 77 % for the CAD edge match: yolo_shape.py); the CAD fit still gives the pose
+    yolo = _yolo_shape(robot.obs["rgb"][cam], robot.obs["K"][cam], kin.camera_pose(cam, q), part.kind, ik.ee_pose(side, q) @ part.held)
+    if yolo is not None:
+        if r is None:
+            r = {"shape": yolo[0], "T": ik.ee_pose(side, q) @ part.held, "scores": {}}
+        elif r["shape"] != yolo[0]:
+            log(f"{side}: {part.kind} shape: YOLO says {yolo[0]} ({yolo[1]:.2f}), the CAD match said {r['shape']}")
+        r["shape"] = yolo[0]
     if r is None or r["shape"] is None:
         log(f"{side}: {part} not identified ({'not in view' if r is None else 'mating face not seen'})")
         return None

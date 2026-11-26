@@ -12,6 +12,7 @@ SHAPES = ("round", "square", "d_flat", "keyed", "dual")
 HAND = {"peg": "right", "socket": "left"}          # each arm works its own zone
 KIND = {v: k for k, v in HAND.items()}
 EASE = {"round": 0, "square": 1, "d_flat": 2, "keyed": 3, "dual": 4}     # easiest insertion first: round needs no turn about the axis, dual two pins at once
+TARGET = ("round", "keyed")                            # team strategy: two sets per attempt, the easy shapes only; never the dual-hole pair
 KNOWN = 0.9                                         # a head-scan shape probability above this counts as known
 
 
@@ -48,10 +49,12 @@ class Planner:
         return float(pr[SHAPES.index(shape)] / pr.sum()) if pr.sum() > 0 else 0.0
 
     def pair_prob(self, peg, sock):
-        return sum(self.match_prob(peg, s) * self.match_prob(sock, s) for s in SHAPES)
+        return sum(self.match_prob(peg, s) * self.match_prob(sock, s) for s in TARGET)
 
     def best_for(self, held):
         """The table part of the other kind most likely to be `held`'s partner (None when no candidate can still be it)."""
+        if held.shape not in TARGET:
+            return None
         cands = [(self.match_prob(p, held.shape), p) for p in self.on_table("socket" if held.kind == "peg" else "peg")]
         cands = [c for c in cands if c[0] > 0]
         return max(cands, key=lambda c: c[0])[1] if cands else None
@@ -66,6 +69,9 @@ class Planner:
         unknown = [s for s, p in (("right", r), ("left", l)) if p is not None and p.shape is None]
         if unknown:
             return ("look", unknown)
+        for side, p in (("right", r), ("left", l)):
+            if p is not None and p.shape not in TARGET:                       # not one of our two shapes: back on the table
+                return ("put_down", side)
         if r and l:
             if r.shape == l.shape:
                 return ("assemble",)
@@ -191,5 +197,5 @@ if __name__ == "__main__":
         made = np.array([m for m, _, _, _ in res])
         print(f"  within 120 s ({kw}): pairs {made.mean():.2f}, all five in {np.mean(made == 5) * 100:.0f} %")
     res = [simulate(rng, p_down=1.0, p_up=0.0, budget=1e9) for _ in range(500)]
-    assert all(m == 5 for m, _, _, _ in res), "with every part graspable all five pairs must be made"
+    assert all(m == len(TARGET) for m, _, _, _ in res), "with every part graspable every target pair must be made"
     print("ok")

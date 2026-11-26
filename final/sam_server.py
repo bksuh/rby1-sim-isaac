@@ -52,6 +52,21 @@ def hand(crops):
     return [{"dp": (a / 1000).tolist(), "z": b.tolist()} for a, b in zip(dp, z)]
 
 
+YOLO_W = os.path.join(os.path.dirname(os.path.abspath(__file__)), "models", "yolo_shape.pt")
+_yolo = {"mtime": None, "net": None}
+
+
+def shape(rgb):
+    """YOLO26 shape detector (yolo_shape.py) on a wrist image: [{"cls": "peg_keyed", "conf", "box": [x0, y0, x1, y1]}], best first; reloaded when the file changes."""
+    from ultralytics import YOLO
+    mtime = os.path.getmtime(YOLO_W)
+    if _yolo["mtime"] != mtime:
+        _yolo["net"], _yolo["mtime"] = YOLO(YOLO_W), mtime
+    r = _yolo["net"].predict(rgb[:, :, ::-1], verbose=False, conf=0.1)[0]         # ultralytics takes BGR arrays
+    out = [{"cls": r.names[int(c)], "conf": float(cf), "box": [float(v) for v in b]} for c, cf, b in zip(r.boxes.cls, r.boxes.conf, r.boxes.xyxy)]
+    return sorted(out, key=lambda d: -d["conf"])
+
+
 def main(path):
     dev = "cuda"
     sam = Sam3Model.from_pretrained("facebook/sam3").to(dev).eval()
@@ -69,6 +84,10 @@ def main(path):
                         if head.get("op") == "hand":                  # hand_net on look crops
                             crops = np.frombuffer(conn.recv_bytes(), np.uint8).reshape(head["n"], hand_net.SIZE, hand_net.SIZE, 3)
                             conn.send_bytes(json.dumps(hand(crops)).encode())
+                            continue
+                        if head.get("op") == "shape":                 # YOLO shape detector on a wrist image
+                            img = np.frombuffer(conn.recv_bytes(), np.uint8).reshape(head["h"], head["w"], 3)
+                            conn.send_bytes(json.dumps(shape(img)).encode())
                             continue
                         if head.get("op") == "classify":              # part_net on crops (N x 128 x 128 x 3)
                             crops = np.frombuffer(conn.recv_bytes(), np.uint8).reshape(head["n"], part_net.SIZE, part_net.SIZE, 3)

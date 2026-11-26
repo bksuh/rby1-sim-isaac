@@ -103,3 +103,13 @@ def hand(crops):
     _conn.send_bytes(json.dumps({"op": "hand", "n": len(crops)}).encode())
     _conn.send_bytes(np.ascontiguousarray(np.stack(crops), np.uint8).tobytes())
     return json.loads(_conn.recv_bytes())
+
+
+def shape(rgb):
+    """YOLO shape detections on a wrist image: [{"cls": "peg_keyed", "conf", "box": [x0, y0, x1, y1]}], best first."""
+    if _conn is None:
+        instances(np.zeros((8, 8, 3), np.uint8), prompts=())
+    rgb = np.ascontiguousarray(rgb, np.uint8)
+    _conn.send_bytes(json.dumps({"op": "shape", "h": rgb.shape[0], "w": rgb.shape[1]}).encode())
+    _conn.send_bytes(rgb.tobytes())
+    return json.loads(_conn.recv_bytes())
