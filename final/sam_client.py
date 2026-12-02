@@ -113,3 +113,11 @@ def shape(rgb):
     _conn.send_bytes(json.dumps({"op": "shape", "h": rgb.shape[0], "w": rgb.shape[1]}).encode())
     _conn.send_bytes(rgb.tobytes())
     return json.loads(_conn.recv_bytes())
+
+
+def close():
+    """Drop the connection: the server serves one client at a time (a bench script inside the simulator holding it open blocks the policy's calls)."""
+    global _conn
+    if _conn is not None:
+        _conn.close()
+        _conn = None

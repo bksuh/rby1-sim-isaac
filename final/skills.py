@@ -152,9 +152,12 @@ def pick(robot, side, part, log, deep=False):
     """Back grasp of `part` (planner.Part with T): fingers open on the way above it, down, close, check, lift 12 cm, check. Keeps the grasp pose (put_down returns the part
     there) and the part in the hand (part.held = T_ee^-1 T_part). Returns True when the part is held."""
     kind = part.kind
+    if lay_case(part) is not None:                                  # a socket not lying on its 84 mm face: laid so first (vertical insertion)
+        if not (yield from lay_on_side(robot, side, part, log)):
+            return False
     yield from look_down(robot, side, part, log)                   # repeatable grasps: aim at where the part really is
-    if deep or (part.kind == "socket" and abs(part.T[2, 2]) < 0.5):  # vertical insertion: shape and which way the part lies, from a low side view, before the grasp
-        yield from side_view(robot, side, part, log)
+    # the head scan's 6D pose is trusted as it is (scaneval.py: rest 100 %, mating axis direction 99 % on 100 parts): no extra look before the grasp. Only the turn of a
+    # keyed part about its axis is not known from above (55 %): decided at the insertion
     cands, width = grasp.grasps(kind, part.T, deep=deep)
     for T_pre, T_grasp in zip(grasp.grasps(kind, part.T, standoff=0.08, deep=deep)[0], cands):
         seed = None
@@ -1241,7 +1244,7 @@ def side_view_pose(side, centre, h_dir, dist, elev, part_T):
     return None
 
 
-def side_view_plan(kind, T):
+def side_view_plan(kind, T, end_known=False):
     """(centre, view directions, elevation, distance, hypotheses [(label, T, shape)]) for the low side view of a part lying as T says (the head's guess, up to the box's
     symmetry), or None when the rest needs none (socket on a side: which end the opening is at and, keyed, which way round; face-down peg: which way round the key is)."""
     import planner as PL
@@ -1257,18 +1260,18 @@ def side_view_plan(kind, T):
         F = np.diag([1.0, -1.0, -1.0, 1.0])
         F[2, 3] = 2 * grasp.MID["socket"]
         hyps = [(f"{s}, {e}{', turned' if r else ''}", T @ (F if e == "end for end" else np.eye(4)) @ (flip_roll if r else np.eye(4)), s)
-                for s in PL.TARGET for e in ("as is", "end for end") for r in ((False, True) if s != "round" else (False,))]
+                for s in PL.TARGET for e in (("as is",) if end_known else ("as is", "end for end")) for r in ((False, True) if s != "round" else (False,))]
         return centre, dirs, (np.radians(25), np.radians(35)), 0.26, hyps
     if kind == "peg" and T[2, 2] < -0.8:
         dirs = [v / np.linalg.norm(v) for v in (np.array([-1.0, 0, 0]), np.array([-1.0, 1.0, 0]), np.array([-1.0, -1.0, 0]), np.array([0, 1.0, 0]), np.array([0, -1.0, 0]))]
         hyps = [(f"{s}{', turned' if r else ''}", T @ (flip_roll if r else np.eye(4)), s) for s in PL.TARGET for r in ((False, True) if s != "round" else (False,))]
-        return centre, dirs, (np.radians(15), np.radians(25)), 0.24, hyps
+        return centre, dirs, (np.radians(15), np.radians(25), np.radians(35), np.radians(45)), 0.28, hyps
     return None
 
 
-def side_view_reach(side, kind, T):
+def side_view_reach(side, kind, T, end_known=False):
     """(ee pose, arm joints) of the first reachable low side view, or None."""
-    plan = side_view_plan(kind, T)
+    plan = side_view_plan(kind, T, end_known)
     if plan is None:
         return None
     centre, dirs, elevs, dist, _ = plan
@@ -1280,11 +1283,14 @@ def side_view_reach(side, kind, T):
     return None
 
 
-def side_decide(rgb, K, T_cam, kind, T, hyps=None):
+BEST_GUESS = True       # side_decide returns its best hypothesis even when the runner-up is close (with a `sure` flag): no second look after the grasp
+
+
+def side_decide(rgb, K, T_cam, kind, T, hyps=None, end_known=False):
     """The full CAD meshes of the hypotheses fitted to the image edges, in two stages: which end the opening is at (the best of each end's hypotheses: reliable), then,
     among that end's, shape and turn (only told apart when the mating face is in view). Returns (costs, T_end (T with the end decided) or None, best (label, T, shape)
     or None)."""
-    hyps = hyps or side_view_plan(kind, T)[4]
+    hyps = hyps or side_view_plan(kind, T, end_known)[4]
     guess = scan.silhouette(kind, T, K, T_cam, rgb.shape[:2], (0, 0, rgb.shape[1], rgb.shape[0]))
     region = shape.held_region(rgb, kind, guess)
     if region is None:
@@ -1305,16 +1311,16 @@ def side_decide(rgb, K, T_cam, kind, T, hyps=None):
     mine = [h for h in hyps if ("end for end" in h[0]) == (end == "end for end")]
     T_end = mine[0][1]
     ranked = sorted(mine, key=lambda h: costs[h[0]])
-    if len(ranked) > 1 and costs[ranked[1][0]] - costs[ranked[0][0]] < 0.15:
-        return costs, T_end, None
-    return costs, T_end, ranked[0]
+    sure = len(ranked) < 2 or costs[ranked[1][0]] - costs[ranked[0][0]] >= 0.15
+    return costs, T_end, (ranked[0] if sure else None) if not BEST_GUESS else (*ranked[0], sure)
 
 
 def side_view(robot, side, part, log):
     """Before the grasp: the wrist camera low beside the part; side_decide picks which end the opening is at, then shape and turn (a second view from the far side when the
     mating face looked away). Sets part.T (the end always when decided), part.shape and part.dir_known (shape and turn decided). True when fully decided."""
     import planner as PL
-    v = side_view_reach(side, part.kind, part.T)
+    ek = getattr(part, "end_known", False)
+    v = side_view_reach(side, part.kind, part.T, ek)
     if v is None:
         log(f"{side}: no low side view of {part} in reach")
         return False
@@ -1324,15 +1330,20 @@ def side_view(robot, side, part, log):
             return False
         rgb, K = robot.obs["rgb"][side], robot.obs["K"][side]
         T_cam = kin.camera_pose(side, robot.q_est())
-        costs, T_end, best = side_decide(rgb, K, T_cam, part.kind, part.T)
+        costs, T_end, best = side_decide(rgb, K, T_cam, part.kind, part.T, end_known=ek)
         log(f"{side}: low side view {attempt + 1} of {part.kind}: " + ", ".join(f"{k} {c:.2f}" for k, c in sorted(costs.items(), key=lambda kv: kv[1])))
         SNAPS.append((f"t{robot.obs['time']:.1f}_side_view_{part.kind}", {k: robot.obs["rgb"][k].copy() for k in ("head", "left", "right")}))
         if T_end is not None:
             part.T = T_end                                               # the end is reliable on its own
-        if best is not None:
-            label, Th, s = best
+        if best is not None and (best[3] or attempt == 1 or T_end is None):
+            label, Th, s, sure = best
+            keep_shape = not sure and part.shape in PL.TARGET                # a close call on the shape: the scan's word stands
+            if keep_shape and s != part.shape:
+                alt = [h for h in side_view_plan(part.kind, part.T, ek)[4] if h[2] == part.shape]
+                if alt:
+                    label, Th, s = min(alt, key=lambda h: costs.get(h[0], 1e9))
             part.T, part.shape, part.probs, part.dir_known = Th, s, np.eye(5)[PL.SHAPES.index(s)], True
-            log(f"{side}: {part.kind} is {s} ({label})")
+            log(f"{side}: {part.kind} is {s} ({label}{'' if sure else ', best guess'})")
             return True
         if attempt == 1 or T_end is None:
             break
@@ -1356,3 +1367,96 @@ def side_view(robot, side, part, log):
     return False
 
 
+
+
+def lay_case(part):
+    """How a socket must be laid on a side before the vertical insertion (its 84 x 39 face down, 66 mm tall, where the side grasp holds it square): (closing axis name,
+    pad height over the table) or None when it already lies so (or is not a socket)."""
+    if part.kind != "socket" or part.T is None:
+        return None
+    R = part.T[:3, :3]
+    if abs(R[2, 2]) > 0.8:                     # opening up / down: pads on the 84 mm faces (part x), 29 mm up; turning about x brings y vertical
+        return "x", 0.029
+    if abs(R[2, 0]) > 0.8:                     # standing 84 mm tall: pads on the end faces (part z), high enough that the top clears the palm; turning about z brings y vertical
+        return "z", 0.048
+    return None
+
+
+def lay_on_side(robot, side, part, log):
+    """Take the socket from above on a horizontal pair of faces, turn it 90 deg about that pair's axis and let it down 2-3 cm over the table: it then lies on its 84 x 39
+    face (lay_case). Its new pose follows from the grasp (which end the opening is at is known: no look needed for that). True when laid."""
+    case = lay_case(part)
+    if case is None:
+        return True
+    axis_name, pad_h = case
+    yield from look_down(robot, side, part, log)
+    R, o = part.T[:3, :3], part.T[:3, 3]
+    centre = o + R @ np.array([0, 0, grasp.MID["socket"]])
+    c = R @ {"x": np.array([1.0, 0, 0]), "z": np.array([0, 0, 1.0])}[axis_name]
+    c[2] = 0
+    c /= np.linalg.norm(c)
+    width = {"x": 0.084, "z": 0.039}[axis_name]
+    pads = np.array([centre[0], centre[1], 0.780 + pad_h])
+    tool = np.array([0, 0, -1.0])
+    plan = None
+    for sgn in (1.0, -1.0):
+        Tg = grasp._ee(sgn * c, tool, pads, 0.0)
+        Tp = grasp._ee(sgn * c, tool, pads, 0.08)
+        q0 = {**robot.q_est(), **WORK}
+        a = ik.solve(side, Tp, q0)
+        b = ik.solve(side, Tg, {**q0, **a}) if a else None
+        if b:
+            plan = (Tg, Tp, a)
+            break
+    if plan is None:
+        log(f"{side}: {part} cannot be taken from above to lay it down")
+        return False
+    Tg, Tp, a = plan
+    yield from together(robot.grip(side, 0.05, steps=10), approach(robot, side, Tp, seed=a, settle=2))
+    yield from descend(robot, side, Tg, settle=8)
+    yield from close_on(robot, side, width)
+    if not holding(robot, side, "socket", width):
+        log(f"{side}: {part} missed while laying it down (fingers {gap(robot, side) * 1000:.0f} mm)")
+        yield from together(robot.grip(side, 0.05, steps=10), robot.reach(side, Tp, settle=5))
+        return False
+    held = np.linalg.inv(ik.ee_pose(side, robot.q_est())) @ part.T
+    yield from lift(robot, side, 0.07)
+    T_ee = ik.ee_pose(side, robot.q_est())
+    cx = T_ee[:3, 0]                                                   # the closing axis
+    done = False
+    for ang in np.radians((90, -90)):
+        Rr = kin.rodrigues(cx, ang)
+        T_t = T_ee.copy()
+        T_t[:3, :3] = Rr @ T_ee[:3, :3]
+        T_part = T_t @ held
+        half = 0.5 * np.abs(T_part[2, :3]) @ np.array(grasp.BODY["socket"])
+        mid = T_part[:3, 3] + T_part[:3, :3] @ np.array([0, 0, grasp.MID["socket"]])
+        T_t[2, 3] += (0.780 + half + 0.025) - mid[2]                      # its lowest point 2.5 cm over the table
+        if ik.solve(side, T_t, robot.q_est()) is None:
+            continue
+        if not (yield from glide_any(robot, side, T_t, settle=8)):
+            continue
+        done = True
+        break
+    if not done:
+        log(f"{side}: {part} cannot be turned to lie on a side here; put back")
+        yield from robot.line({side: Tg}, step=0.005, settle=5)
+        yield from robot.grip(side, 0.05, steps=15)
+        yield from lift(robot, side, 0.10)
+        return False
+    T_air = ik.ee_pose(side, robot.q_est()) @ held
+    yield from robot.grip(side, 0.05, steps=12)
+    yield from robot.wait(40)
+    yield from lift(robot, side, 0.10)
+    # where it lies now: as it hung, set down flat (y exactly vertical, z horizontal)
+    y = np.array([0, 0, np.sign(T_air[2, 1]) or 1.0])
+    z = T_air[:3, 2] - (T_air[:3, 2] @ y) * y
+    z /= np.linalg.norm(z)
+    T_new = np.eye(4)
+    T_new[:3, :3] = np.column_stack([np.cross(y, z), y, z])
+    mid = T_air[:3, 3] + T_air[:3, :3] @ np.array([0, 0, grasp.MID["socket"]])
+    mid[2] = 0.780 + 0.033
+    T_new[:3, 3] = mid - T_new[:3, :3] @ np.array([0, 0, grasp.MID["socket"]])
+    part.T, part.end_known = T_new, True
+    log(f"{side}: {part} laid on a side (opening towards {np.round(z[:2], 2)})")
+    return True
