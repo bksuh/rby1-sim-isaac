@@ -86,9 +86,9 @@ def close_on(robot, side, width, steps=25):
     yield from robot.grip(side, max(0.0, width / 2 - SQUEEZE), steps=steps)
 
 
-def holding(robot, side, kind):
+def holding(robot, side, kind, width=None):
     """The fingers stopped on the part (about its width apart), not closed on air."""
-    return gap(robot, side) > grasp.SPEC[kind]["width"] - 0.015
+    return gap(robot, side) > (width or grasp.SPEC[kind]["width"]) - 0.015
 
 
 def view_pose(side, T_grasp, part_centre, height=0.18):
@@ -117,7 +117,7 @@ def look_down(robot, side, part, log):
     """Hover where the wrist camera sees the part, re-fit its pose on the table from that close view (SAM 3 mask + the box silhouette on the known table plane).
     Returns True when part.T was refined."""
     import sam_client
-    T_grasp = grasp.back_grasp(part.kind, part.T)[0]
+    T_grasp = (grasp.grasps(part.kind, part.T)[0] or grasp.back_grasp(part.kind, part.T))[0]
     centre = part.T[:3, 3] + part.T[:3, 2] * 0.02
     T_view = view_pose(side, T_grasp, centre)
     if T_view is None or not (yield from robot.reach(side, T_view, settle=12)):
@@ -137,7 +137,7 @@ def look_down(robot, side, part, log):
         log(f"{side}: {part} not found in the close view")
         return False
     face = "down" if part.T[2, 2] < -0.8 else "up" if part.T[2, 2] > 0.8 else None
-    sc, f, x, y, yaw, T = scan.fit_blob(part.kind, best[1], K, T_cam, faces=[face] if face else None)
+    sc, f, x, y, yaw, T = scan.fit_blob(part.kind, best[1], K, T_cam, faces=[face] if face else None, axis=None if face else part.T[:3, 2])
     # keep the turn closest to the old one (the box looks the same every 180 deg)
     if T[:3, 0] @ part.T[:3, 0] < 0 and face:
         Rz = np.diag([-1.0, -1.0, 1.0])
@@ -148,12 +148,15 @@ def look_down(robot, side, part, log):
     return True
 
 
-def pick(robot, side, part, log):
+def pick(robot, side, part, log, deep=False):
     """Back grasp of `part` (planner.Part with T): fingers open on the way above it, down, close, check, lift 12 cm, check. Keeps the grasp pose (put_down returns the part
     there) and the part in the hand (part.held = T_ee^-1 T_part). Returns True when the part is held."""
     kind = part.kind
     yield from look_down(robot, side, part, log)                   # repeatable grasps: aim at where the part really is
-    for T_pre, T_grasp in zip(grasp.back_grasp(kind, part.T, standoff=0.08), grasp.back_grasp(kind, part.T)):
+    if deep or (part.kind == "socket" and abs(part.T[2, 2]) < 0.5):  # vertical insertion: shape and which way the part lies, from a low side view, before the grasp
+        yield from side_view(robot, side, part, log)
+    cands, width = grasp.grasps(kind, part.T, deep=deep)
+    for T_pre, T_grasp in zip(grasp.grasps(kind, part.T, standoff=0.08, deep=deep)[0], cands):
         seed = None
         for start in (None, WORK):                                 # IK from where the arm is, else from the working posture
             q = {**robot.q_est(), **(start or {})}
@@ -165,18 +168,19 @@ def pick(robot, side, part, log):
             continue
         yield from together(robot.grip(side, 0.045, steps=10), approach(robot, side, T_pre, seed=seed, settle=2))
         yield from descend(robot, side, T_grasp, settle=8)
-        yield from close_on(robot, side, grasp.SPEC[kind]["width"])
+        yield from close_on(robot, side, width)
         a, b = FINGERS[side]
         log(f"{side}: closed on {part}: part {-(robot.obs['q'][a] + robot.obs['q'][b]) / 2 * 1000:+.1f} mm off the fingers' middle, gap {gap(robot, side) * 1000:.1f} mm")
-        if not holding(robot, side, kind):
+        if not holding(robot, side, kind, width):
             log(f"{side}: {part} missed (fingers closed to {gap(robot, side) * 1000:.0f} mm)")
             yield from together(robot.grip(side, 0.045, steps=10), robot.reach(side, T_pre, settle=5))
             return False
-        part.T_grasp = T_grasp
+        part.T_grasp, part.width, part.deep = T_grasp, width, deep and part.T[2, 2] < -0.8
         part.held = np.linalg.inv(ik.ee_pose(side, robot.q_est())) @ part.T
         part.looked = False
+        part.on_side = abs(part.T[2, 2]) < 0.5
         yield from lift(robot, side, max(0.12, Z_SAFE - T_grasp[2, 3]))
-        if not holding(robot, side, kind):
+        if not holding(robot, side, kind, width):
             log(f"{side}: {part} dropped while lifting")
             return False
         return True
@@ -252,6 +256,12 @@ def classify(robot, side, part, log):
             if part.kind == "peg":                                              # the CAD fit places the peg sideways best (0.5 mm), the grasp tilts it best (0.3 deg)
                 T_use = T_grasp.copy()
                 T_use[:3, 3] = T[:3, 3]
+        if getattr(part, "on_side", False) and part.kind == "socket":         # held from the side: from above its two ends looked alike; the opening's edges decide
+            F = np.diag([1.0, -1.0, -1.0, 1.0])
+            F[2, 3] = 2 * grasp.MID["socket"]                                    # end for end about the body centre
+            T_use = _which_way(robot.obs["rgb"][cam], robot.obs["K"][cam], T_cam, part.kind, r["shape"], T_use, side, log, flip=F, labels=("opening as is", "end for end"))
+        if r["shape"] in ("keyed", "d_flat", "dual"):                          # not the same turned 180 deg about the axis: the full CAD edges decide which way round
+            T_use = _which_way(robot.obs["rgb"][cam], robot.obs["K"][cam], T_cam, part.kind, r["shape"], T_use, side, log)
         part.held = np.linalg.inv(ik.ee_pose(side, q)) @ T_use
         part.looked = True
         ESTIMATES[part.kind] = T_use
@@ -266,12 +276,64 @@ def classify(robot, side, part, log):
     return r["shape"]
 
 
+def _which_way(rgb, K, T_cam, kind, shape_name, T, side, log, flip=None, labels=("as is", "turned")):
+    """T or T @ flip (default: turned 180 deg about the part axis), whichever the full CAD mesh's edges (pin key / flat / second pin / the opening) fit better in the image."""
+    flip = np.diag([-1.0, -1.0, 1.0, 1.0]) if flip is None else flip
+    guess = scan.silhouette(kind, T, K, T_cam, rgb.shape[:2], (0, 0, rgb.shape[1], rgb.shape[0]))
+    region = shape.held_region(rgb, kind, guess)
+    if region is None:
+        return T
+    costs = {}
+    for tag, T0 in ((labels[0], T), (labels[1], T @ flip)):
+        _, costs[tag] = shape.refine_edges(rgb, K, T_cam, kind, shape_name, T0, region, iters=1)
+    best = min(costs, key=costs.get)
+    log(f"{side}: {kind} by the CAD edges: {labels[0]} {costs[labels[0]]:.2f}, {labels[1]} {costs[labels[1]]:.2f} -> {best}")
+    return T if best == labels[0] else T @ flip
+
+
 def look(robot, held, log):
     """held = {side: part} whose shapes are wanted. The socket reads square-on at the meet pose (right camera), the peg at the second pose (left camera); only the poses
     needed are visited, both hands moving together. Returns {side: shape or None}."""
     # with the wrist cameras of bracket E one meet pose shows each camera the other hand's mating face square-on (study_meet.py): both parts at once
+    # first both hands at the stored meet pose: each camera sees the other hand's back-grasped part; a part held from the side is then shown on its own (its hand turns
+    # it to face the other camera, which stays put): one hand cannot both present its part and keep its camera on the other one
     yield from together(*(robot.reach(s, np.array(MEET[s]), settle=20, seed=MEET["q"]) for s in ("right", "left")))
-    return {side: classify(robot, side, part, log) for side, part in held.items()}
+    out = {side: classify(robot, side, part, log) for side, part in held.items() if not getattr(part, "on_side", False)}
+    for side, part in held.items():
+        if getattr(part, "on_side", False):
+            yield from robot.reach(side, meet_pose(side, part), settle=20, seed=MEET["q"])
+            out[side] = classify(robot, side, part, log)
+    # a socket held on its side may be the other way round (from above its two ends look alike): turn the guess, show the other end, look again
+    # only on the first look (not yet seen since the pick): the look right before the insertion must not undo a decided end on a bad view
+    again = {s: p for s, p in held.items() if out[s] is None and not getattr(p, "looked", False) and getattr(p, "on_side", False) and p.kind == "socket" and not getattr(p, "turned", False)}
+    if again:
+        for s, p in again.items():
+            F = np.diag([1.0, -1.0, -1.0, 1.0])                              # 180 deg about the x line through the body centre: the axis reversed, the body where it was
+            F[2, 3] = 2 * grasp.MID[p.kind]
+            p.held = p.held @ F
+            p.turned = True
+            log(f"{s}: {p.kind} end not seen: trying it the other way round")
+        yield from together(*(robot.reach(s, meet_pose(s, held.get(s)), settle=20, seed=MEET["q"]) for s in again))
+        out.update({s: classify(robot, s, p, log) for s, p in again.items()})
+    return out
+
+
+def meet_pose(side, part):
+    """Hand pose for the look: the part where a back-grasped one sits at the stored meet pose (mating face square-on to the other hand's camera); the hand without a part
+    (or a back grasp) goes to the stored pose. The turn about the axis that solves IK is used."""
+    T_meet = np.array(MEET[side])
+    if part is None or not getattr(part, "on_side", False):
+        return T_meet
+    kind = part.kind
+    held_back = np.linalg.inv(grasp.back_grasp(kind, np.eye(4))[0])              # back grasp: the part in the hand frame
+    T_part = T_meet @ held_back
+    for roll in np.radians((0, 90, 270, 180)):
+        Rz = np.eye(4)
+        Rz[:3, :3] = kin.rodrigues([0, 0, 1.0], roll)
+        T = T_part @ Rz @ np.linalg.inv(part.held)
+        if ik.solve(side, T, {**WORK, **MEET["q"]}) is not None:
+            return T
+    return T_meet
 
 
 def put_down(robot, side, part, log):
@@ -971,3 +1033,326 @@ def assemble(robot, peg, sock, log):
     yield from robot.move(dict(WORK), steps=60, settle=5)
     log("set released over the bin")
     return True
+
+
+def glide(robot, side, T_goal, torso=None, settle=10):
+    """The hand of `side` to T_goal along a straight line with its orientation turned evenly (axis-angle), the trunk going to `torso` (torso_1..3) on the way:
+    IK at each small step, seeded by the previous, then one joint path. Joint-space moves (reach / move) sweep the hand through wide arcs. False when a step does not solve."""
+    q = robot.q_est()
+    T0 = ik.ee_pose(side, q)
+    Rr = T0[:3, :3].T @ T_goal[:3, :3]
+    ang = np.arccos(np.clip((np.trace(Rr) - 1) / 2, -1, 1))
+    axis = np.array([Rr[2, 1] - Rr[1, 2], Rr[0, 2] - Rr[2, 0], Rr[1, 0] - Rr[0, 1]])
+    axis = axis / np.linalg.norm(axis) if np.linalg.norm(axis) > 1e-9 else np.array([0, 0, 1.0])
+    n = max(5, int(ang / np.radians(6)), int(np.linalg.norm(T_goal[:3, 3] - T0[:3, 3]) / 0.02))
+    t_names = ("torso_1", "torso_2", "torso_3")
+    t0 = [q[k] for k in t_names]
+    wps, qq = [], dict(q)
+    for k in range(1, n + 1):
+        u = k / n
+        T = np.eye(4)
+        T[:3, :3] = T0[:3, :3] @ kin.rodrigues(axis, ang * u)
+        T[:3, 3] = T0[:3, 3] + u * (T_goal[:3, 3] - T0[:3, 3])
+        if torso is not None:
+            qq.update({nm: a + u * (b - a) for nm, a, b in zip(t_names, t0, torso)})
+        sol = ik.solve(side, T, qq)
+        if sol is None:
+            return False
+        qq.update(sol)
+        wps.append({nm: qq[nm] for nm in list(sol) + (list(t_names) if torso is not None else [])})
+    yield from robot.path(wps, steps_per=2, settle=settle)            # path() still caps every joint at 1.9 rad/s
+    return True
+
+
+def glide_any(robot, side, T_goal, torso=None, settle=10):
+    """glide(), else in two legs: turn in place then move, or move then turn. False when none solves (nothing moved in the leg that failed)."""
+    if (yield from glide(robot, side, T_goal, torso=torso, settle=settle)):
+        return True
+    T0 = ik.ee_pose(side, robot.q_est())
+    turn_first, move_first = T_goal.copy(), T0.copy()
+    turn_first[:3, 3] = T0[:3, 3]
+    move_first[:3, 3] = T_goal[:3, 3]
+    for mid in (turn_first, move_first):
+        if (yield from glide(robot, side, mid, torso=torso, settle=2)):
+            return (yield from glide(robot, side, T_goal, settle=settle))
+    return False
+
+
+def upright(c, yaw, gap):
+    """(T_socket, T_peg) for the vertical insertion: socket opening up at centre c of its opening face, turned `yaw` about vertical; the peg above it, pin down, x along
+    the socket's x (keys line up), its plate `gap` m over the socket face (0 = seated)."""
+    T_s, T_p = np.eye(4), np.eye(4)
+    T_s[:3, :3] = kin.rodrigues([0, 0, 1.0], yaw)
+    T_s[:3, 3] = c - np.array([0, 0, SOCKET_DEPTH])
+    T_p[:3, :3] = T_s[:3, :3] @ np.diag([1.0, -1.0, -1.0])
+    T_p[:3, 3] = c + np.array([0, 0, PLATE + gap])
+    return T_s, T_p
+
+
+def assemble_upright(robot, peg, sock, log):
+    """Socket (held from the side, grasp.grasps) turned opening up, the peg lowered onto it from above (gravity seats it); the peg hand lets go and leaves, the socket
+    hand alone carries the upright set over the bin and lets it drop the last few cm (an upright set stays joined: droptest.py)."""
+    inv = np.linalg.inv
+    q0 = {**robot.q_est(), **WORK}
+    found = None
+    for c in ((0.43, 0.0, 0.98), (0.43, 0.06, 0.98), (0.38, 0.0, 0.95), (0.48, 0.0, 0.98), (0.43, 0.0, 1.05), (0.38, 0.06, 1.02)):
+        for yaw in np.radians(range(0, 360, 30)):
+            T_s, _ = upright(np.array(c), yaw, 0.0)
+            sl = ik.solve("left", T_s @ inv(sock.held), q0)
+            if sl is None:
+                continue
+            q, sols = {**q0, **sl}, []
+            for g in (0.08, 0.02, 0.0):
+                s_ = ik.solve("right", upright(np.array(c), yaw, g)[1] @ inv(peg.held), q)
+                if s_ is None:
+                    break
+                sols.append(s_)
+                q = {**q, **s_}
+            if len(sols) == 3:
+                found = (np.array(c), yaw, sl, sols[0])
+                break
+        if found:
+            break
+    if found is None:
+        log("upright insertion: no pose solves")
+        return False
+    c, yaw, sl, sr = found
+    log(f"upright insertion at ({c[0]:.2f}, {c[1]:.2f}, {c[2]:.2f}), yaw {np.degrees(yaw):.0f} deg")
+    # both hands glide there (straight lines, the socket turned evenly): a joint-space move swung the socket down to the table on the way
+    # the peg hand out of the way first (at the look pose it sits where the socket goes: the socket knocked the peg 28 deg in the fingers), then the socket into
+    # place, then the peg in from above
+    if ik.ee_pose("right", robot.q_est())[1, 3] > -0.08:                 # the peg hand only steps aside when it is near the middle
+        yield from robot.move({n_: WORK[n_] for n_ in ik.ARM["right"]}, settle=2)
+    ok = [(yield from glide_any(robot, "left", upright(c, yaw, 0.0)[0] @ inv(sock.held), settle=10))]
+    T_r = ik.ee_pose("right", robot.q_est())
+    T_r[2, 3] = max(T_r[2, 3], c[2] + 0.15)
+    ok.append((yield from glide_any(robot, "right", T_r, settle=2)) and (yield from glide_any(robot, "right", upright(c, yaw, 0.08)[1] @ inv(peg.held))))
+    if not all(ok):
+        log("upright insertion: glide did not solve, joint moves instead")
+        yield from robot.reach("right", upright(c, yaw, 0.08)[1] @ inv(peg.held), settle=10, seed=sr)
+        yield from robot.reach("left", upright(c, yaw, 0.0)[0] @ inv(sock.held), settle=15, seed=sl)
+    rel = {g: inv(upright(c, yaw, g)[0]) @ upright(c, yaw, g)[1] for g in (0.08, 0.02, 0.0)}
+
+    def target(g):
+        T_s = ik.ee_pose("left", robot.q_est()) @ sock.held                 # where the socket is now (as the hand believes)
+        return T_s @ rel[g] @ inv(peg.held)
+
+    yield from robot.line({"right": target(0.02)}, settle=10)
+    snap(robot, "insert_ready")
+    # straight down with the same small twist as the horizontal insertion, 3 mm past seated
+    q = robot.q_est()
+    T_s_now = ik.ee_pose("left", q) @ sock.held
+    g_end = 0.017 if getattr(peg, "deep", False) else -0.003            # deep grip: the fingertips must stay off the socket face; the peg drops the rest
+    wps, qq, n = [], dict(q), 30
+    for k in range(1, n + 1):
+        g = 0.02 + (g_end - 0.02) * k / n if g_end > 0 else 0.02 - 0.023 * k / n
+        th = np.radians(4.0 if peg.shape in ("square", "d_flat", "keyed") else 0.0) * np.sin(2 * np.pi * k / 10)
+        Rz = np.eye(4)
+        Rz[:2, :2] = [[np.cos(th), -np.sin(th)], [np.sin(th), np.cos(th)]]
+        P = T_s_now @ rel[0.0]
+        P[:3, 3] = P[:3, 3] - P[:3, 2] * g
+        sol = ik.solve("right", P @ Rz @ inv(peg.held), qq)
+        if sol is None:
+            break
+        qq.update(sol)
+        wps.append(dict(sol))
+    if len(wps) == n:
+        yield from robot.path(wps, steps_per=2, settle=10)
+    else:
+        yield from robot.line({"right": target(0.0)}, step=0.002, steps_per=3, settle=10)
+    snap(robot, "inserted")
+    q = robot.q_est()
+    ESTIMATES["peg"], ESTIMATES["socket"] = ik.ee_pose("right", q) @ peg.held, ik.ee_pose("left", q) @ sock.held
+    if os.path.exists("/tmp/rt758_dev/STOP_AFTER_INSERT"):
+        return True
+    # the peg hand opens and goes up and home; the peg sits in the socket by its weight
+    yield from robot.grip("right", 0.045, steps=15)
+    yield from lift(robot, "right", 0.10)
+    yield from robot.move({n_: WORK[n_] for n_ in ik.ARM["right"]}, settle=3)
+    # the socket hand alone: set upright over the bin, socket bottom DROP over the floor, then let go
+    DROP, FLOOR = 0.05, 0.786
+    T_hold = ik.ee_pose("left", robot.q_est())
+    T_sock = T_hold @ sock.held
+    plan = None
+    for (x, y) in ((0.70, 0.0), (0.66, 0.0), (0.70, 0.06), (0.66, 0.06), (0.74, 0.0)):
+        for tor in ((0.3, -0.6, 0.9), (0.4, -0.8, 1.1), (0.2, -0.4, 0.6), (0.5, -1.0, 1.3)):
+            qt = {**robot.q_est(), "torso_1": tor[0], "torso_2": tor[1], "torso_3": tor[2]}
+            for dyaw in np.radians((0, 30, -30, 60, -60, 90, -90)):
+                R = kin.rodrigues([0, 0, 1.0], dyaw)
+                Ts = np.eye(4)
+                Ts[:3, :3] = R @ T_sock[:3, :3]
+                Ts[:3, 3] = (x, y, FLOOR + DROP)
+                Ta = Ts.copy()
+                Ta[2, 3] += 0.15
+                a = ik.solve("left", Ta @ inv(sock.held), qt)
+                b = ik.solve("left", Ts @ inv(sock.held), {**qt, **a}) if a else None
+                if b:
+                    plan = (tor, Ta, Ts, a, b)
+                    break
+            if plan:
+                break
+        if plan:
+            break
+    if plan is None:
+        log("upright set-down: bin not reachable, letting go where it is")
+        yield from robot.grip("left", 0.045, steps=15)
+        return True
+    tor, Ta, Ts, a, b = plan
+    log(f"upright set-down at ({Ts[0, 3]:.2f}, {Ts[1, 3]:.2f}), trunk {tor}")
+    T_up = ik.ee_pose("left", robot.q_est())
+    T_up[2, 3] += 0.08
+    yield from robot.line({"left": T_up}, settle=3)
+    if not (yield from glide_any(robot, "left", Ta @ inv(sock.held), torso=tor)):
+        log("upright set-down: glide did not solve, joint move instead")
+        yield from robot.move({"torso_1": tor[0], "torso_2": tor[1], "torso_3": tor[2], **a}, settle=10)
+    yield from robot.line({"left": Ts @ inv(sock.held)}, step=0.005, steps_per=3, settle=20)
+    snap(robot, "over_bin")
+    yield from robot.grip("left", 0.05, steps=20)
+    yield from robot.wait(60)
+    T_up = ik.ee_pose("left", robot.q_est())
+    T_up[2, 3] += 0.10
+    yield from robot.line({"left": T_up}, settle=3)
+    snap(robot, "released")
+    yield from robot.move(dict(WORK), steps=90, settle=10)
+    log("set released upright over the bin")
+    return True
+
+
+def side_view_pose(side, centre, h_dir, dist, elev, part_T):
+    """ee pose whose wrist camera sits `dist` from `centre`, `elev` above the horizontal, on the `h_dir` side, looking at it (image up = world up), with the fingertips
+    clear of the table and the part; None when no turn about the viewing axis solves IK."""
+    up = np.array([0, 0, 1.0])
+    p_c = centre + dist * (np.cos(elev) * h_dir + np.sin(elev) * up)
+    z = (centre - p_c) / np.linalg.norm(centre - p_c)
+    y = -up - (-up @ z) * z
+    y /= np.linalg.norm(y)
+    x = np.cross(y, z)
+    for roll in np.radians((0, 30, -30, 60, -60, 90, -90)):
+        R = np.column_stack([x, y, z]) @ kin.rodrigues([0, 0, 1.0], roll)
+        T_cam = np.eye(4)
+        T_cam[:3, :3], T_cam[:3, 3] = R, p_c
+        T_ee = T_cam @ np.linalg.inv(kin.MOUNTS[side])
+        tip = (T_ee @ np.array([0, 0, -(PAD + 0.03), 1.0]))[:3]
+        if tip[2] < 0.80 or np.linalg.norm(tip[:2] - centre[:2]) < 0.07:
+            continue
+        sol = ik.solve(side, T_ee, dict(WORK))
+        if sol is not None:
+            return T_ee, sol
+    return None
+
+
+def side_view_plan(kind, T):
+    """(centre, view directions, elevation, distance, hypotheses [(label, T, shape)]) for the low side view of a part lying as T says (the head's guess, up to the box's
+    symmetry), or None when the rest needs none (socket on a side: which end the opening is at and, keyed, which way round; face-down peg: which way round the key is)."""
+    import planner as PL
+    centre = T[:3, 3] + T[:3, :3] @ np.array([0, 0, grasp.MID[kind]])
+    flip_roll = np.diag([-1.0, -1.0, 1.0, 1.0])
+    if kind == "socket" and abs(T[2, 2]) < 0.5:
+        a = T[:3, 2].copy()
+        a[2] = 0
+        a /= np.linalg.norm(a)
+        b = np.cross([0, 0, 1.0], a)
+        b = b if b[0] < 0 else -b                                        # the perpendicular towards the robot
+        dirs = [v / np.linalg.norm(v) for v in (a + b, -a + b, a, -a)]   # oblique onto an end and a side
+        F = np.diag([1.0, -1.0, -1.0, 1.0])
+        F[2, 3] = 2 * grasp.MID["socket"]
+        hyps = [(f"{s}, {e}{', turned' if r else ''}", T @ (F if e == "end for end" else np.eye(4)) @ (flip_roll if r else np.eye(4)), s)
+                for s in PL.TARGET for e in ("as is", "end for end") for r in ((False, True) if s != "round" else (False,))]
+        return centre, dirs, (np.radians(25), np.radians(35)), 0.26, hyps
+    if kind == "peg" and T[2, 2] < -0.8:
+        dirs = [v / np.linalg.norm(v) for v in (np.array([-1.0, 0, 0]), np.array([-1.0, 1.0, 0]), np.array([-1.0, -1.0, 0]), np.array([0, 1.0, 0]), np.array([0, -1.0, 0]))]
+        hyps = [(f"{s}{', turned' if r else ''}", T @ (flip_roll if r else np.eye(4)), s) for s in PL.TARGET for r in ((False, True) if s != "round" else (False,))]
+        return centre, dirs, (np.radians(15), np.radians(25)), 0.24, hyps
+    return None
+
+
+def side_view_reach(side, kind, T):
+    """(ee pose, arm joints) of the first reachable low side view, or None."""
+    plan = side_view_plan(kind, T)
+    if plan is None:
+        return None
+    centre, dirs, elevs, dist, _ = plan
+    for el in elevs:
+        for h in dirs:
+            v = side_view_pose(side, centre, h, dist, el, T)
+            if v:
+                return v
+    return None
+
+
+def side_decide(rgb, K, T_cam, kind, T, hyps=None):
+    """The full CAD meshes of the hypotheses fitted to the image edges, in two stages: which end the opening is at (the best of each end's hypotheses: reliable), then,
+    among that end's, shape and turn (only told apart when the mating face is in view). Returns (costs, T_end (T with the end decided) or None, best (label, T, shape)
+    or None)."""
+    hyps = hyps or side_view_plan(kind, T)[4]
+    guess = scan.silhouette(kind, T, K, T_cam, rgb.shape[:2], (0, 0, rgb.shape[1], rgb.shape[0]))
+    region = shape.held_region(rgb, kind, guess)
+    if region is None:
+        return {}, None, None
+    costs = {lab: shape.refine_edges(rgb, K, T_cam, kind, s, Th, region, iters=1)[1] for lab, Th, s in hyps}
+    ends = {}
+    for lab, Th, s in hyps:
+        e = "end for end" if "end for end" in lab else "as is"
+        if e not in ends or costs[lab] < costs[ends[e][0]]:
+            ends[e] = (lab, Th)
+    if len(ends) > 1:
+        (ea, (la, Ta)), (eb, (lb, Tb)) = sorted(ends.items(), key=lambda kv: costs[kv[1][0]])
+        if costs[lb] - costs[la] < 0.2:
+            return costs, None, None
+        end = ea
+    else:
+        end = next(iter(ends))
+    mine = [h for h in hyps if ("end for end" in h[0]) == (end == "end for end")]
+    T_end = mine[0][1]
+    ranked = sorted(mine, key=lambda h: costs[h[0]])
+    if len(ranked) > 1 and costs[ranked[1][0]] - costs[ranked[0][0]] < 0.15:
+        return costs, T_end, None
+    return costs, T_end, ranked[0]
+
+
+def side_view(robot, side, part, log):
+    """Before the grasp: the wrist camera low beside the part; side_decide picks which end the opening is at, then shape and turn (a second view from the far side when the
+    mating face looked away). Sets part.T (the end always when decided), part.shape and part.dir_known (shape and turn decided). True when fully decided."""
+    import planner as PL
+    v = side_view_reach(side, part.kind, part.T)
+    if v is None:
+        log(f"{side}: no low side view of {part} in reach")
+        return False
+    for attempt in (0, 1):
+        if (yield from approach(robot, side, v[0], seed=v[1], settle=12)) is False:
+            log(f"{side}: could not get to the low side view of {part}")
+            return False
+        rgb, K = robot.obs["rgb"][side], robot.obs["K"][side]
+        T_cam = kin.camera_pose(side, robot.q_est())
+        costs, T_end, best = side_decide(rgb, K, T_cam, part.kind, part.T)
+        log(f"{side}: low side view {attempt + 1} of {part.kind}: " + ", ".join(f"{k} {c:.2f}" for k, c in sorted(costs.items(), key=lambda kv: kv[1])))
+        SNAPS.append((f"t{robot.obs['time']:.1f}_side_view_{part.kind}", {k: robot.obs["rgb"][k].copy() for k in ("head", "left", "right")}))
+        if T_end is not None:
+            part.T = T_end                                               # the end is reliable on its own
+        if best is not None:
+            label, Th, s = best
+            part.T, part.shape, part.probs, part.dir_known = Th, s, np.eye(5)[PL.SHAPES.index(s)], True
+            log(f"{side}: {part.kind} is {s} ({label})")
+            return True
+        if attempt == 1 or T_end is None:
+            break
+        # the mating face looked away from the camera: view it from the far side
+        centre = part.T[:3, 3] + part.T[:3, :3] @ np.array([0, 0, grasp.MID[part.kind]])
+        h = part.T[:3, 2].copy()
+        h[2] = 0
+        h /= np.linalg.norm(h)
+        v = None
+        for el in np.radians((25, 35, 45)):
+            for hd in (h, (h + np.cross([0, 0, 1.0], h)) / np.sqrt(2), (h - np.cross([0, 0, 1.0], h)) / np.sqrt(2)):
+                v = side_view_pose(side, centre, hd, 0.26, el, part.T)
+                if v:
+                    break
+            if v:
+                break
+        if v is None:
+            log(f"{side}: the opening of {part} is out of the camera's reach")
+            break
+    log(f"{side}: low side view of {part.kind}: shape / turn undecided (the look after the grasp decides)")
+    return False
+
+

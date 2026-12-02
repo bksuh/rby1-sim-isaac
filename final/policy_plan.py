@@ -4,6 +4,8 @@ import os
 
 import numpy as np
 
+import grasp
+
 import kin
 import planner as PL
 import sam_client
@@ -33,7 +35,7 @@ def to_planner(found):
             pr = np.array(d["probs"][k:k + 5])
             probs = pr / pr.sum()
         up = bool(d["T"][2, 2] > 0.8)                                     # face-up: taken by a regrasp (top grasp + handover)
-        p = PL.Part(len(parts), d["kind"], T=d["T"], probs=probs, graspable=bool(d["T"][2, 2] < -0.8) or up)
+        p = PL.Part(len(parts), d["kind"], T=d["T"], probs=probs, graspable=bool(grasp.grasps(d["kind"], d["T"])[0]) or (up and d["kind"] == "peg"))      # a fixed grasp (grasp.grasps) or, peg face-up, the handover
         p.face_up = up
         parts.append(p)
     return parts
@@ -72,7 +74,9 @@ def flow():
                 if ok:
                     a[1][s].face_up = False
             rest = [s for s in sides if s not in ups]
-            oks = yield from together(*(skills.pick(ROBOT, s, a[1][s], log) for s in rest))
+            # the peg is gripped deep when its socket lies on a side (vertical insertion: the peg drops home, so the fingertips may stand proud of the plate)
+            sock_side = "left" in a[1] and abs(a[1]["left"].T[2, 2]) < 0.5
+            oks = yield from together(*(skills.pick(ROBOT, s, a[1][s], log, deep=(s == "right" and sock_side)) for s in rest))
             for s, ok in zip(rest, oks):
                 pl.picked(s, a[1][s], bool(ok))
         elif a[0] == "look":
@@ -83,8 +87,10 @@ def flow():
             yield from skills.put_down(ROBOT, a[1], pl.held(a[1]), log)
             pl.put(a[1])
         elif a[0] == "assemble":
-            # always look again right before the insertion: the parts may have moved in the fingers since they were picked / identified
-            yield from skills.look(ROBOT, {"right": pl.held("right"), "left": pl.held("left")}, log)
+            # look again right before the horizontal insertion (the parts may have moved in the fingers); the vertical one trusts the grasp (shape and way round were
+            # decided from the low side view before it)
+            if not getattr(pl.held("left"), "on_side", False) or not all(getattr(pl.held(sd), "dir_known", False) for sd in ("right", "left")):
+                yield from skills.look(ROBOT, {"right": pl.held("right"), "left": pl.held("left")}, log)
             if os.path.exists("/tmp/rt758_dev/STOP_AFTER_LOOK"):
                 import ik
                 q = ROBOT.q_est()
@@ -92,7 +98,10 @@ def flow():
                 skills.ESTIMATES["socket"] = ik.ee_pose("left", q) @ pl.held("left").held
                 RESULT["q_enc"], RESULT["off"] = dict(ROBOT.obs["q"]), dict(ROBOT.off)
                 break
-            yield from skills.assemble(ROBOT, pl.held("right"), pl.held("left"), log)
+            if getattr(pl.held("left"), "on_side", False):              # socket held from the side: turned opening up, the peg from above
+                yield from skills.assemble_upright(ROBOT, pl.held("right"), pl.held("left"), log)
+            else:
+                yield from skills.assemble(ROBOT, pl.held("right"), pl.held("left"), log)
             pl.assembled()
             if os.path.exists("/tmp/rt758_dev/STOP_AFTER_INSERT") or os.path.exists("/tmp/rt758_dev/STOP_BEFORE_INSERT"):
                 RESULT["insert_names"] = (pl.parts, )

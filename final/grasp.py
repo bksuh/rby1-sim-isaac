@@ -26,13 +26,17 @@ def _ee(closing, tool, pads, standoff):
     return T
 
 
-def back_grasp(kind, T_part, standoff=0.0, axis="y"):
+DEEP = {"peg": 0.0105}          # deep back grasp: pads across the middle of the plate (it cannot turn in the fingers); the tips stand 14.5 mm proud of the plate face, so
+                                # the peg is let go once the pin is in and drops home (vertical insertion only)
+
+
+def back_grasp(kind, T_part, standoff=0.0, axis="y", depth=None):
     """Candidate ee poses (4x4, base frame) for a back grasp of the part at T_part: the two signs of the closing axis (part y, or part x when a handover giver holds y).
     `standoff` backs the hand off along the tool axis (pre-grasp)."""
     s = SPEC[kind]
     R, o = T_part[:3, :3], T_part[:3, 3]
     tool = R @ np.array([0, 0, 1.0])                  # from the back towards the mating face
-    pads = o + tool * s["depth"]                      # the back face is the part's bottom face (z = 0): its centre is the origin
+    pads = o + tool * (s["depth"] if depth is None else depth)      # the back face is the part's bottom face (z = 0): its centre is the origin
     return [_ee(sign * (R @ AXES[axis]), tool, pads, standoff) for sign in (1.0, -1.0)]
 
 
@@ -48,3 +52,22 @@ def top_grasp(kind, T_part, standoff=0.0):
     c = c - c[2] * np.array([0, 0, 1.0])
     c /= np.linalg.norm(c)
     return [_ee(sign * c, tool, pads, standoff) for sign in (1.0, -1.0)], axis
+
+
+BODY = {"socket": (0.084, 0.066, 0.039), "peg": (0.072, 0.054, 0.021)}       # box of the body / plate (the pin lies along z: sideways when the part is on a side)
+PALM_CLEAR = 0.039              # pad centre to where the gripper body starts (sidegrip.py: a socket 84 mm tall, half 42, stopped the hand 7 mm high; 66 mm tall held square)
+
+
+def grasps(kind, T_part, standoff=0.0, deep=False):
+    """The fixed grasp for the part's rest pose: (candidate ee poses, closing width). Face-down: the back grasp. On a side: from above on the horizontal pair of side faces,
+    pads at mid-depth (the mating face, sideways, stays free; the grasp is the same whichever way the axis points). Face-up: none (the palm would cover the mating face)."""
+    z = T_part[2, 2]
+    if z < -0.8:
+        return back_grasp(kind, T_part, standoff, depth=DEEP.get(kind) if deep else None), SPEC[kind]["width"]
+    if abs(z) < 0.5:
+        half = 0.5 * np.abs(T_part[2, :3]) @ np.array(BODY[kind])         # half of its height as it lies: the pads go to mid-height
+        if half > PALM_CLEAR:                                               # the top would meet the gripper body first: grasped off-centre, it spins in the fingers
+            return [], None
+        cands, axis = top_grasp(kind, T_part, standoff)
+        return cands, WIDTH[kind][axis]
+    return [], None
