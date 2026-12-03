@@ -20,7 +20,9 @@ def run(bench, job):
     import skills
     import stereo6d
     import stereo_view
-    for m in (ik, grasp, skills, rviz_live, stereo6d, stereo_view):
+    import motion_client
+    import stereo_client
+    for m in (ik, grasp, skills, rviz_live, stereo6d, stereo_view, motion_client, stereo_client):
         importlib.reload(m)
     from isaacsim.core.prims import RigidPrim
     from layout import PARTS, TABLE, body_corners
@@ -73,9 +75,9 @@ def run(bench, job):
     comp = {}
     LOOP = [n for n in names if n.startswith(("torso", "left_arm", "right_arm"))]
 
-    def drive(q_from, q_to, ticks, learn=0.0):
+    def drive(q_from, q_to, ticks, learn=0.0, ease=True):
         for k in range(1, ticks + 1):
-            u = 0.5 - 0.5 * np.cos(np.pi * k / ticks)
+            u = 0.5 - 0.5 * np.cos(np.pi * k / ticks) if ease else k / ticks
             qq = {n: q_from.get(n, 0.0) + u * (q_to.get(n, q_from.get(n, 0.0)) - q_from.get(n, 0.0)) for n in set(q_from) | set(q_to)}
             bench.arm.set_joint_position_targets(np.array([qq.get(n, bench.home[i]) + comp.get(n, 0.0) for i, n in enumerate(names)], np.float32)[None])
             bench.advance(1)
@@ -105,26 +107,38 @@ def run(bench, job):
             res.append(E)
         return res
 
-    def plan_legs(side, q0, first, poses):
-        """IK along straight legs first -> poses...; an item {"E", "free"} keeps only the tool axis (turn free). (start q, [path per leg]) or None."""
-        s0 = ik.solve(side, first, q0)
-        if s0 is None:
-            return None
-        qq, legs, prev = {**q0, **s0}, [], first
-        start = dict(qq)
-        for E_ in poses:
-            free = isinstance(E_, dict)
-            E_ = E_["E"] if free else E_
-            path = []
-            for E in line(prev, E_):
-                s_ = ik.solve(side, E, qq, free_yaw=free)
-                if s_ is None or max(abs(s_[k] - qq[k]) for k in s_) > 0.35:
-                    return None
-                qq = {**qq, **s_}
-                path.append(dict(qq))
-            legs.append(path)
-            prev = ik.ee_pose(side, qq) if free else E_
-        return start, legs
+    def plan(fn, *args):
+        """A motion-server call while the simulator keeps running (the robot holds its last targets), as the real robot waits for its planner."""
+        import threading
+        import motion_client
+        box = {}
+        def work():
+            try:
+                box["r"] = motion_client.call(fn, *args)
+            except Exception as e:                                         # noqa: BLE001
+                box["e"] = e
+        th = threading.Thread(target=work, daemon=True)
+        th.start()
+        k = 0
+        while th.is_alive():
+            bench.advance(1)
+            k += 1
+            if k % 4 == 0:
+                bench.world.render()
+        if "e" in box:
+            raise box["e"]
+        return box["r"]
+
+    def arrive(q, sides, tol=0.003, rounds=8):
+        """Hold the commanded q until every listed hand is within tol of where q puts it (the drives lag and sag); returns the worst gap [m]."""
+        gap = 0.0
+        for _ in range(rounds):
+            qm = q_now()
+            gap = max(np.linalg.norm(ik.ee_pose(s_, qm)[:3, 3] - ik.ee_pose(s_, q)[:3, 3]) for s_ in sides)
+            if gap < tol:
+                break
+            drive(q, q, 15, learn=0.5)
+        return gap
 
     def true_T(n):
         return np.array(rviz_live.truth([n])[n])
@@ -140,7 +154,7 @@ def run(bench, job):
                 qq = p_[min(len(p_) - 1, int((i + 1) * len(p_) / n_) - 1 if n_ else 0)]
                 tgt.update({k: qq[k] for k in ARM[side]})
                 tgt.update({k: qq[k] for k in ("torso_1", "torso_2", "torso_3")})
-            q = drive(q, {**tgt, **extra}, ticks)
+            q = drive(q, {**tgt, **extra}, ticks if 0 < i < n_ - 1 else 2 * ticks, ease=False)     # constant speed along the path, gentler first / last step
         return q
 
     # ---- one head scan at the start: drive to the scan posture, look, drive back
@@ -178,48 +192,6 @@ def run(bench, job):
         est = {n: true_T(n) for n in keep}
     q = drive(q, {**RB.WORK, **opened("left"), **opened("right")}, 120)
 
-    torsos = [(sq, lean) for lean in (0.5, 0.65, 0.35) for sq in (0.6, 0.75, 0.85)]
-    LIFT = 0.15
-
-    def socket_plan(side, T0, slot, torso):
-        sq, lean = torso
-        qt = {**q, "torso_1": sq, "torso_2": -2 * sq, "torso_3": sq + lean}
-        cands = grasp.top_grasp("socket", T0)[0]
-        pres = grasp.top_grasp("socket", T0, standoff=0.08)[0]
-        for Tg, Tp in zip(cands, pres):
-            held = inv(Tg) @ T0
-            for yaw in (0.0, np.pi):
-                T_slot = np.eye(4)
-                T_slot[:3, :3] = Rotation.from_euler("z", yaw).as_matrix()
-                T_slot[:3, 3] = [slot[0], slot[1], skills.BIN_FLOOR + 0.004]
-                E_place = T_slot @ inv(held)
-                E_lift = Tg.copy()
-                E_lift[2, 3] += LIFT
-                E_pre = E_place.copy()
-                E_pre[2, 3] = E_lift[2, 3]
-                r = plan_legs(side, qt, Tp, [Tg, E_lift, {"E": E_pre}, E_pre, E_place])
-                if r:
-                    return r, held, T_slot
-        return None
-
-    def peg_plan(side, T0, Ts, torso, turn_list):
-        sq, lean = torso
-        qt = {**q, "torso_1": sq, "torso_2": -2 * sq, "torso_3": sq + lean}
-        cands = grasp.grasps("peg", T0, deep=True)[0]
-        pres = grasp.grasps("peg", T0, standoff=0.08, deep=True)[0]
-        for turn in turn_list:
-            for Tg, Tp in zip(cands, pres):
-                held = inv(Tg) @ T0
-                E_over = over(Ts, 0.045, turn) @ inv(held)
-                E_lift = Tg.copy()
-                E_lift[2, 3] += LIFT
-                E_high = E_over.copy()
-                E_high[2, 3] = max(E_lift[2, 3], E_over[2, 3])
-                r = plan_legs(side, qt, Tp, [Tg, E_lift, {"E": E_high}, E_high, E_over])
-                if r:
-                    return r, held, turn
-        return None
-
     def over(Ts, gap, turn):
         M = np.eye(4)
         M[:3, :3] = np.diag([1.0, -1.0, -1.0])
@@ -228,126 +200,118 @@ def run(bench, job):
         Rt[:3, :3] = Rotation.from_euler("z", turn).as_matrix()
         return Ts @ M @ Rt
 
-    def schedule(items, planner):
-        """items: [(part, target...)]; returns phases [[(side, part, plan)...]]: a phase holds one job per arm, both on one torso pose."""
-        for torso in torsos:                                               # both at once, either assignment
-            for sides in (("left", "right"), ("right", "left")):
-                plans = [planner(s, it, torso) for s, it in zip(sides, items)]
-                if all(plans):
-                    return [[(s, it, p) for s, it, p in zip(sides, items, plans)]]
-        phases = []                                                        # one after the other, whichever arm reaches
-        for it in items:
-            for torso in torsos:
-                for s in ("left", "right"):
-                    p = planner(s, it, torso)
-                    if p:
-                        phases.append([(s, it, p)])
-                        break
-                else:
-                    continue
-                break
-            else:
-                phases.append([(None, it, None)])
-        return phases
-
     # ---- sockets to the slots
     placed, slot_of = {}, {}
-    sock_items = [f"{sh}_socket" for sh in SHAPES]
-    used = set()
-
-    def sock_planner(side, n, torso):
-        return socket_plan(side, est[n], SLOT[side], torso)
-
-    phases = schedule(sock_items, sock_planner)
-    for ph in phases:
-        if any(s is None for s, _, _ in ph):
-            out.append(f"{ph[0][1]}: no arm / torso reaches it and a slot")
-            continue
-        sides = [s for s, _, _ in ph]
-        if len(ph) == 1 and SLOT[sides[0]] in used:                        # that arm's slot is taken: the other slot
-            s, n, _ = ph[0]
-            other = "right" if s == "left" else "left"
-            for torso in torsos:
-                p = socket_plan(s, est[n], SLOT[other], torso)
-                if p:
-                    ph = [(s, n, p)]
-                    break
-        notes["note"] = " + ".join(f"{s}: {n}" for s, n, _ in ph) + " -> slot"
-        out.append(f"sockets: {'both at once' if len(ph) == 2 else 'one arm'}: " + ", ".join(f"{s} arm {n}" for s, n, _ in ph))
-        starts = {s: p[0][0] for s, n, p in ph}
-        legs = {s: p[0][1] for s, n, p in ph}
-        op = {k: v for s in starts for k, v in opened(s).items()}
-        cl = {k: v for s in starts for k, v in closed(s, 0.084).items()}
-        tgt = dict(q)
-        for s, st in starts.items():
-            tgt.update({k: st[k] for k in ARM[s] + ["torso_1", "torso_2", "torso_3"]})
-        q = drive(q, {**tgt, **op}, 150)
-        q = together(q, {s: legs[s][0] for s in legs}, op, 8)
-        q = drive(q, {**q, **cl}, 25)
-        bench.advance(40)
-        for i in range(1, 5):
-            q = together(q, {s: legs[s][i] for s in legs}, cl, 6 if i != 4 else 10)
-        settle(q)
-        q = drive(q, {**q, **{k: v + (0.006 if v > 0 else -0.006) for k, v in cl.items()}}, 40)
-        bench.advance(60)
-        q = drive(q, {**q, **op}, 30)
-        ups = {}
-        for s, n, p in ph:
-            E_up = ik.ee_pose(s, q)
-            E_up[2, 3] += 0.10
-            ups[s] = [{**q, **ik.solve(s, E, q, margin=0.01, iters=400)} for E in line(ik.ee_pose(s, q), E_up)]
-            used.add(SLOT[s] if p[2][:3, 3][1] * SLOT[s][1] > 0 else SLOT["right" if s == "left" else "left"])
-            slot_of[n] = p[2]
-        q = together(q, ups, op, 6)
-        q = drive(q, {**q, **{k: RB.WORK[k] for s in ups for k in ARM[s]}}, 90)
-    bench.advance(60)
-    for n, T_slot in slot_of.items():                                      # where the sockets now are: one head look at the bin (or the truth)
-        placed[n] = T_slot
-    if stereo and slot_of:
-        import cv2
-        import stereo_client
-        import vision
-        from rig import STEREO
-        tgt = np.mean([T[:3, 3] for T in slot_of.values()], axis=0)
-        best = None
-        for h0 in np.linspace(-0.9, 0.9, 37):
-            for h1 in np.linspace(-0.3, 1.4, 35):
-                qq = {**q, "head_0": h0, "head_1": h1}
-                Tc = kin.camera_pose("head", qq)
-                v_ = tgt - Tc[:3, 3]
-                sc = Tc[:3, 2] @ (v_ / np.linalg.norm(v_))
-                if best is None or sc > best[0]:
-                    best = (sc, h0, h1)
-        q = drive(q, {**q, "head_0": best[1], "head_1": best[2]}, 40)
-        bench.advance(30)
-        left, right, _, K, T_cam = stereo_view.capture(bench)
-        depth = stereo_client.depth(left, right, K, STEREO["head"])
-        rviz_live.cloud(depth, left, K, T_cam)
-        m = cv2.erode(vision.masks(left)["socket"], np.ones((5, 5), np.uint8)) > 0
-        for n, T_slot in slot_of.items():
-            sh = n.split("_")[0]
-            res = [r_ for H in ((np.eye(4), np.diag([-1.0, -1.0, 1.0, 1.0])) if sh == "keyed" else (np.eye(4),))
-                   for r_ in [stereo6d.track(depth, m, K, T_cam, sh, "socket", T_slot @ H)] if r_[0] is not None]
-            if res:
-                placed[n] = min(res, key=lambda r_: r_[1])[0]
-            Tt = true_T(n)
-            out.append(f"after placing {n}: look off the truth {np.round((placed[n][:3, 3] - Tt[:3, 3]) * 1000, 2)} mm")
-    else:
-        placed = {n: true_T(n) for n in slot_of}
-    for n in slot_of:
-        Tt = true_T(n)
-        d = (Tt[:3, 3] - slot_of[n][:3, 3]) * 1000
-        out.append(f"{n}: on the bin floor {np.hypot(d[0], d[1]):.2f} mm off its slot")
+    import motion_client
+    plan_s = 0.0
+    todo = [f"{sh}_socket" for sh in SHAPES]
+    for attempt in range(2):                                               # a socket not found on its slot afterwards is taken again (once)
+      if not todo:
+        break
+      t_plan = time.time()
+      phases = plan("schedule", "socket", q, est, None, todo, [tuple(T[:2, 3]) for n_, T in slot_of.items() if n_ not in todo])
+      plan_s += time.time() - t_plan
+      new = []
+      for ph in phases:
+          if any(s is None for s, _, _ in ph):
+              out.append(f"{ph[0][1]}: no arm / torso reaches it and a slot")
+              continue
+          notes["note"] = " + ".join(f"{s}: {n}" for s, n, _ in ph) + " -> slot"
+          out.append(f"sockets: {'both at once' if len(ph) == 2 else 'one arm'}: " + ", ".join(f"{s} arm {n}" for s, n, _ in ph))
+          starts = {s: p[0][0] for s, n, p in ph}
+          legs = {s: p[0][1] for s, n, p in ph}
+          op = {k: v for s in starts for k, v in opened(s).items()}
+          cl = {k: v for s in starts for k, v in closed(s, 0.084).items()}
+          tgt = dict(q)
+          for s, st in starts.items():
+              tgt.update({k: st[k] for k in ARM[s] + ["torso_1", "torso_2", "torso_3"]})
+          q = drive(q, {**tgt, **op}, 150)
+          comp.clear()                                                       # the sag learned elsewhere does not hold here: learn it again over the part
+          settle(q, rounds=3)
+          q = together(q, {s: legs[s][0] for s in legs}, op, 8)
+          g = arrive(q, list(legs))
+          if g > 0.003:
+              out.append(f"   hands still {g * 1000:.1f} mm off the grasp when closing")
+          q = drive(q, {**q, **cl}, 25)
+          bench.advance(40)
+          for s, n, p in ph:                                                 # what the hand holds now (truth, for the record)
+              Tn = true_T(n)
+              Ee = ik.ee_pose(s, q_now())
+              out.append(f"   {n}: before lift, hand {np.round(Ee[:3, 3], 3)} vs planned grasp {np.round((ik.ee_pose(s, legs[s][0][-1]))[:3, 3], 3)}; part at {np.round(Tn[:3, 3], 3)}")
+          q = together(q, {s: legs[s][1] for s in legs}, cl, 6)
+          for s, n, p in ph:
+              out.append(f"   {n}: after lift, part z {true_T(n)[2, 3]:.3f} ({'held' if true_T(n)[2, 3] > 0.82 else 'NOT held'})")
+          for i in range(2, 4):                                              # carry, turn over the slot
+              q = together(q, {s: legs[s][i] for s in legs}, cl, 6)
+          settle(q, rounds=4)                                                # sag learned up here, once
+          q = together(q, {s: legs[s][4] for s in legs}, cl, 3)              # straight down, one go
+          bench.advance(15)
+          q = drive(q, {**q, **op}, 20)
+          bench.advance(20)
+          ups = {}
+          for s, n, p in ph:
+              E_up = ik.ee_pose(s, q)
+              E_up[2, 3] += 0.10
+              pth = plan("straight", s, q, ik.ee_pose(s, q), E_up)
+              if pth:
+                  ups[s] = pth
+              slot_of[n] = p[2]
+          q = together(q, ups, op, 6)
+          q = drive(q, {**q, **{k: RB.WORK[k] for s in ups for k in ARM[s]}}, 90)
+      bench.advance(60)
+      if stereo and slot_of:
+          import cv2
+          import stereo_client
+          import vision
+          from rig import STEREO
+          tgt = np.mean([T[:3, 3] for T in slot_of.values()], axis=0)
+          best = None
+          for h0 in np.linspace(-0.9, 0.9, 37):
+              for h1 in np.linspace(-0.3, 1.4, 35):
+                  qq = {**q, "head_0": h0, "head_1": h1}
+                  Tc = kin.camera_pose("head", qq)
+                  v_ = tgt - Tc[:3, 3]
+                  sc = Tc[:3, 2] @ (v_ / np.linalg.norm(v_))
+                  if best is None or sc > best[0]:
+                      best = (sc, h0, h1)
+          q = drive(q, {**q, "head_0": best[1], "head_1": best[2]}, 40)
+          bench.advance(30)
+          left, right, _, K, T_cam = stereo_view.capture(bench)
+          depth = stereo_client.depth(left, right, K, STEREO["head"])
+          rviz_live.cloud(depth, left, K, T_cam)
+          m = cv2.erode(vision.masks(left)["socket"], np.ones((5, 5), np.uint8)) > 0
+          for n, T_slot in slot_of.items():
+              sh = n.split("_")[0]
+              res = [r_ for H in ((np.eye(4), np.diag([-1.0, -1.0, 1.0, 1.0])) if sh == "keyed" else (np.eye(4),))
+                     for r_ in [stereo6d.track(depth, m, K, T_cam, sh, "socket", T_slot @ H)] if r_[0] is not None]
+              placed.pop(n, None)
+              if res:
+                  placed[n] = min(res, key=lambda r_: r_[1])[0]
+                  out.append(f"after placing {n}: look off the truth {np.round((placed[n][:3, 3] - true_T(n)[:3, 3]) * 1000, 2)} mm")
+              else:
+                  out.append(f"after placing {n}: not seen on its slot")
+      else:
+          placed = {n: true_T(n) for n in slot_of}
+      for n in slot_of:
+          Tt = true_T(n)
+          d = (Tt[:3, 3] - slot_of[n][:3, 3]) * 1000
+          out.append(f"{n}: on the bin floor {np.hypot(d[0], d[1]):.2f} mm off its slot")
+      for n in list(slot_of):                                              # is it really on its slot? (as measured: the look, or the truth)
+          Tm = placed.get(n)
+          ok = Tm is not None and np.hypot(*(Tm[:2, 3] - slot_of[n][:2, 3])) < 0.02 and abs(Tm[2, 3] - skills.BIN_FLOOR) < 0.015 and Tm[2, 2] > 0.95
+          if not ok:
+              out.append(f"{n}: not on its slot -> " + ("taken again" if attempt == 0 else "given up"))
+              del slot_of[n]
+              placed.pop(n, None)
+              if not stereo:
+                  est[n] = true_T(n)                                       # ponytail: stereo keeps the first scan's pose (a new look at the table next)
+      todo = [n for n in todo if n not in slot_of]
 
     # ---- pegs onto the socket of their shape
-    peg_items = [f"{sh}_peg" for sh in SHAPES if f"{sh}_socket" in placed]
-
-    def peg_planner(side, n, torso):
-        sh = n.split("_")[0]
-        turns = (0.0, np.pi) if sh == "keyed" else tuple(np.radians(range(0, 360, 30)))
-        return peg_plan(side, est[n], placed[f"{sh}_socket"], torso, turns)
-
-    for ph in schedule(peg_items, peg_planner):
+    t_plan = time.time()
+    peg_phases = plan("schedule", "peg", q, est, placed)
+    plan_s += time.time() - t_plan
+    for ph in peg_phases:
         if any(s is None for s, _, _ in ph):
             out.append(f"{ph[0][1]}: no arm / torso reaches it and its socket")
             continue
@@ -361,37 +325,59 @@ def run(bench, job):
         for s, st in starts.items():
             tgt.update({k: st[k] for k in ARM[s] + ["torso_1", "torso_2", "torso_3"]})
         q = drive(q, {**tgt, **op}, 150)
+        comp.clear()                                                       # the sag learned elsewhere does not hold here: learn it again over the part
+        settle(q, rounds=3)
         q = together(q, {s: legs[s][0] for s in legs}, op, 8)
+        g = arrive(q, list(legs))
+        if g > 0.003:
+            out.append(f"   hands still {g * 1000:.1f} mm off the grasp when closing")
         q = drive(q, {**q, **cl}, 25)
         bench.advance(40)
-        for i in range(1, 5):
-            q = together(q, {s: legs[s][i] for s in legs}, cl, 6 if i < 4 else 8)
+        q = together(q, {s: legs[s][1] for s in legs}, cl, 6)                # lifted
         settle(q)
-        downs = {}
-        for s, n, p in ph:
+        tails = {}
+        for s, n, p in ph:                                                 # the peg as it actually sits in the hand: the rest of the way planned again with it
             sh = n.split("_")[0]
-            held, turn = p[1], p[2]
-            Ts = placed[f"{sh}_socket"]
-            downs[s] = (n, sh, held, turn, Ts)
-        paths = {s: [] for s in downs}
+            held = inv(ik.ee_pose(s, q_now())) @ true_T(n) if not stereo else p[1]           # ponytail: stereo keeps the planned grasp (a look at the held peg next)
+            box = (held @ np.array([[1, 0, 0, 0], [0, 1, 0, 0], [0, 0, 1, 0.0255], [0, 0, 0, 1.0]]), (0.072, 0.054, 0.051))
+            turns = (0.0, np.pi) if sh == "keyed" else tuple(np.radians(range(0, 360, 30)))
+            tails[s] = (n, plan("peg_tail", s, q, held, placed[f"{sh}_socket"], turns, box))
+        for s, (n, t) in list(tails.items()):
+            if t is None:
+                out.append(f"   {n}: no way from the lift to its socket with the grasp as it is; put back later")
+                del tails[s]
+        plans = {s: t for s, (n, t) in tails.items()}
+        if len(plans) == 2 and plan("pair_free", q, plans):
+            for i in range(3):
+                q = together(q, {s: plans[s][0][1][i] for s in plans}, cl, 8)
+        else:
+            for s, pl in plans.items():                                     # one arm after the other
+                for i in range(3):
+                    q = together(q, {s: pl[0][1][i]}, cl, 8)
+        settle(q)
+        downs = {s: (tails[s][0], tails[s][0].split("_")[0], pl[1], pl[2], placed[f"{tails[s][0].split('_')[0]}_socket"]) for s, pl in plans.items()}
+        paths = {}
         for s, (n, sh, held, turn, Ts) in downs.items():
-            qq = dict(q)
-            for E in line(over(Ts, 0.045, turn) @ inv(held), over(Ts, 0.017, turn) @ inv(held), step=0.001):
-                qq = {**qq, **ik.solve(s, E, qq, margin=0.01, iters=400)}
-                paths[s].append(qq)
-        q = together(q, paths, cl, 5)
+            pth = plan("straight", s, q, over(Ts, 0.045, turn) @ inv(held), over(Ts, 0.017, turn) @ inv(held), 0.001)
+            if pth:
+                paths[s] = pth
+        if paths:
+            q = together(q, paths, cl, 5)
         bench.advance(30)
         for s, (n, sh, held, turn, Ts) in list(downs.items()):
             short = ik.ee_pose(s, q_now())[2, 3] - (over(Ts, 0.017, turn) @ inv(held))[2, 3]
             out.append(f"   {n}: hand {short * 1000:+.1f} mm from where it was sent")
             if short > 0.004 and sh == "keyed":                            # the key is the other way: up, turn, down again (this arm alone)
-                for E in line(ik.ee_pose(s, q), over(Ts, 0.045, turn) @ inv(held)):
-                    q = drive(q, {**q, **ik.solve(s, E, q, margin=0.01, iters=400)}, 6)
-                for E in line(over(Ts, 0.045, turn) @ inv(held), over(Ts, 0.045, turn + np.pi) @ inv(held)):
-                    q = drive(q, {**q, **ik.solve(s, E, q, margin=0.01, iters=400)}, 8)
-                for E in line(over(Ts, 0.045, turn + np.pi) @ inv(held), over(Ts, 0.017, turn + np.pi) @ inv(held), step=0.001):
-                    q = drive(q, {**q, **ik.solve(s, E, q, margin=0.01, iters=400)}, 5)
-                out.append(f"   {n}: turned 180 deg and tried again")
+                seq = [(ik.ee_pose(s, q), over(Ts, 0.045, turn) @ inv(held), 0.015), (over(Ts, 0.045, turn) @ inv(held), over(Ts, 0.045, turn + np.pi) @ inv(held), 0.015),
+                       (over(Ts, 0.045, turn + np.pi) @ inv(held), over(Ts, 0.017, turn + np.pi) @ inv(held), 0.001)]
+                for A, B, st in seq:
+                    pth = plan("straight", s, q, A, B, st)
+                    if pth is None:
+                        out.append(f"   {n}: the turned retry is out of reach")
+                        break
+                    q = together(q, {s: pth}, cl, 5)
+                else:
+                    out.append(f"   {n}: turned 180 deg and tried again")
         q = drive(q, {**q, **{k: v + (0.006 if v > 0 else -0.006) for k, v in cl.items()}}, 40)
         bench.advance(60)
         q = drive(q, {**q, **op}, 30)
@@ -399,8 +385,11 @@ def run(bench, job):
         for s in downs:
             E_up = ik.ee_pose(s, q)
             E_up[2, 3] += 0.10
-            ups[s] = [{**q, **ik.solve(s, E, q, margin=0.01, iters=400)} for E in line(ik.ee_pose(s, q), E_up)]
-        q = together(q, ups, op, 6)
+            pth = plan("straight", s, q, ik.ee_pose(s, q), E_up)
+            if pth:
+                ups[s] = pth
+        if ups:
+            q = together(q, ups, op, 6)
         q = drive(q, {**q, **{k: RB.WORK[k] for s in ups for k in ARM[s]}}, 90)
     bench.advance(120)
     seat = skills.SOCKET_DEPTH + skills.PLATE
@@ -410,7 +399,7 @@ def run(bench, job):
         ok = abs(rel[2, 3] - seat) < 0.003 and rel[2, 2] < -0.99
         done += ok
         out.append(f"{sh} SET: peg {rel[2, 3] * 1000:.1f} mm above the socket base (seated {seat * 1000:.0f}), axes {rel[2, 2]:+.3f} -> {'SEATED' if ok else 'not seated'}")
-    out.append(f"{done}/2 sets; robot time {(bench.ticks - t_start) / 120:.1f} s (sim), wall {time.time() - wall0:.0f} s (incl. planning / vision)")
+    out.append(f"{done}/2 sets; robot time {(bench.ticks - t_start) / 120:.1f} s (sim), wall {time.time() - wall0:.0f} s, of which planning {plan_s:.1f} s")
     notes["note"] = f"{done}/2 sets"
     rviz_live.snapshot(bench, note=notes["note"])
     return "\n".join(out)

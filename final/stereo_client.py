@@ -15,7 +15,7 @@ _proc = None
 
 def start():
     global _proc
-    if _proc is not None or _connect() is not None:
+    if (_proc is not None and _proc.poll() is None) or _connect() is not None:      # alive (a killed server is started again)
         return
     clean = {k: v for k, v in os.environ.items() if not k.startswith(("PYTHON", "LD_LIBRARY", "CARB", "EXP_PATH", "ISAAC"))}     # not Isaac's Python setup
     _proc = subprocess.Popen([PYTHON, "-I", os.path.join(os.path.dirname(os.path.abspath(__file__)), "stereo_server.py"), SOCK], env=clean, start_new_session=True,
