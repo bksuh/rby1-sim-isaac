@@ -27,6 +27,8 @@ SNAPS = []                                             # (label, {camera: rgb}) 
 def snap(robot, label):
     SNAPS.append((f"t{robot.obs['time']:.1f}_{label}", {k: v.copy() for k, v in robot.obs["rgb"].items()}))
 BIN = {"right": (0.70, -0.07, 1.00), "left": (0.70, 0.07, 1.00)}       # above the bin (inner X 0.60-0.81, Y +-0.17), each hand on its half
+SLOTS = {"round": (0.665, 0.085), "keyed": (0.665, -0.085)}   # socket slots on the bin floor (opening up, body x along base x, either way round); 22 mm to the near
+                                                                # wall for a finger; reached with the torso leaned 0.5-0.65 (offline IK)
 
 
 Z_SAFE = 1.03                   # [m] ee height for travelling with the tool down: fingertips ~13 cm lower, 4 cm over the tallest resting part (a socket on its side, 84 mm)

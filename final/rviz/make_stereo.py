@@ -8,8 +8,7 @@ import kin
 import robot as RB
 from rig import FRAMES, MOUNTS, RESOLUTION
 
-SLOTS = {"round": (0.665, 0.085), "keyed": (0.665, -0.085)}        # socket slots in the bin (opening up, 84 mm side along x); skills.py keeps the same numbers
-FLOOR = 0.786
+from skills import BIN_FLOOR as FLOOR, SLOTS  # noqa: E402
 
 q = {**RB.WORK, "head_1": RB.SCAN["head_1"]}
 cams = {}

@@ -1,0 +1,51 @@
+"""Writer side of the RViz live view (rviz/live.py polls the file): robot joints, every part's true pose, estimates and the bin slots, written atomically as JSON.
+Bench scripts call snapshot(bench, ...) as they go; the GUI is not needed to watch."""
+import json
+import os
+
+import numpy as np
+
+PATH = os.environ.get("RT758_RVIZ_LIVE", "/tmp/rt758_dev/live.json")
+
+
+def write(**kw):
+    """Merge the given keys into the live file."""
+    try:
+        data = json.load(open(PATH))
+    except (OSError, ValueError):
+        data = {}
+    data.update({k: (v.tolist() if isinstance(v, np.ndarray) else v) for k, v in kw.items()})
+    tmp = PATH + ".tmp"
+    json.dump(data, open(tmp, "w"))
+    os.replace(tmp, PATH)
+
+
+def truth(names=None):
+    """{part name: 4x4 list} of the parts' true poses (Isaac side)."""
+    from isaacsim.core.prims import RigidPrim
+    from layout import PARTS
+    from scipy.spatial.transform import Rotation
+    out = {}
+    for n in names or PARTS:
+        v = RigidPrim("/World/Parts/" + n)
+        v.initialize()
+        (p,), (qw,) = v.get_world_poses()
+        T = np.eye(4)
+        T[:3, :3] = Rotation.from_quat(np.asarray(qw)[[1, 2, 3, 0]]).as_matrix()
+        T[:3, 3] = p
+        out[n] = T.tolist()
+    return out
+
+
+def snapshot(bench, est=None, note=None, targets=None):
+    """Joints and true part poses now; est {name: 4x4} (drawn green), targets {label: 4x4} (part outlines where a part should go), note (text over the robot)."""
+    import skills
+    kw = {"q": dict(zip(bench.names, [float(v) for v in bench.arm.get_joint_positions()[0]])), "parts": truth(),
+          "slots": {k: [x, y, skills.BIN_FLOOR] for k, (x, y) in skills.SLOTS.items()}}
+    if est is not None:
+        kw["est"] = {k: np.asarray(v).tolist() for k, v in est.items()}
+    if note is not None:
+        kw["note"] = note
+    if targets is not None:
+        kw["targets"] = {k: np.asarray(v).tolist() for k, v in targets.items()}
+    write(**kw)

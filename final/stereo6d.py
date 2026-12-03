@@ -137,6 +137,16 @@ def fit(depth, K, T_cam, mask, shape_name, kind, T0):
     return best[1], best[2], costs, bool(second - best[0] > SURE_GAP)
 
 
+def fit_any(depth, K, T_cam, mask, kind, T0, shapes=shape.SHAPES):
+    """Shape too: fit() for every candidate CAD; (shape, T, label, sure, {shape: best cost}); sure needs both the shape and its turn to stand out."""
+    res = {s_: fit(depth, K, T_cam, mask, s_, kind, T0) for s_ in shapes}
+    best = {s_: min(r[2].values()) for s_, r in res.items()}
+    order = sorted(best, key=best.get)
+    s0 = order[0]
+    T, lab, _, sure = res[s0]
+    return s0, T, lab, sure and (len(order) < 2 or best[order[1]] - best[s0] > SURE_GAP), best
+
+
 def _selfcheck():
     import robot as RB
     from layout import TABLE

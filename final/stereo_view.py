@@ -8,15 +8,32 @@ import numpy as np
 
 def run(bench, job):
     import dev_run
-    import kin
     import robot as RB
     import stereo_client
     from rig import STEREO
     stereo_client.start()                                                # loads while the scene settles
     seed = int(job.get("seed", 1))
     dev_run.reset(bench, seed, test=True)
+    left, right, gt, K, T_cam = capture(bench, RB.SCAN)
+    t0 = time.time()
+    depth = stereo_client.depth(left, right, K, STEREO["head"]).astype(np.float32)
+    dt = time.time() - t0
+    out = job.get("out", "/tmp/rt758_dev/stereo_view.npz")
+    np.savez_compressed(out, left=left, right=right, depth=depth, gt=gt, K=K, T_cam=T_cam)
+    ok = np.isfinite(depth) & np.isfinite(gt) & (gt < 3)
+    err = np.abs(depth[ok] - gt[ok]) * 1000
+    near = ok & (gt < 1.0)                                               # the table and the parts, not the floor beyond
+    e2 = np.abs(depth[near] - gt[near]) * 1000
+    return (f"{left.shape[1]}x{left.shape[0]}, depth in {dt:.1f} s (first call includes the model load); fx {K[0, 0]:.1f}\n"
+            f"|stereo - truth| all valid: median {np.median(err):.2f} mm, 90% {np.percentile(err, 90):.2f} mm\n"
+            f"within 1 m (table + parts): median {np.median(e2):.2f} mm, 90% {np.percentile(e2, 90):.2f} mm, 99% {np.percentile(e2, 99):.1f} mm  -> {out}")
+
+
+def capture(bench, q_set):
+    """Robot set (not driven) to q_set, the head pair rendered: (left, right, ground-truth depth, K, T_cam of the left eye)."""
+    import kin
     names = list(bench.names)
-    full = np.array([RB.SCAN.get(n, bench.home[k]) for k, n in enumerate(names)], np.float32)[None]
+    full = np.array([q_set.get(n, bench.home[k]) for k, n in enumerate(names)], np.float32)[None]
     bench.arm.set_joint_positions(full)
     bench.arm.set_joint_position_targets(full)
     bench.arm.set_joint_velocities(np.zeros_like(full))
@@ -39,16 +56,4 @@ def run(bench, job):
     left, right = (np.ascontiguousarray(c.get_rgba()[:, :, :3]) for c in cams)
     gt = np.asarray(cams[0].get_depth(), np.float32)                     # read off the annotator now (get_current_frame() held a stale frame)
     K = np.asarray(cams[0].get_intrinsics_matrix(), float)
-    t0 = time.time()
-    depth = stereo_client.depth(left, right, K, STEREO["head"]).astype(np.float32)
-    dt = time.time() - t0
-    T_cam = kin.camera_pose("head", q)
-    out = job.get("out", "/tmp/rt758_dev/stereo_view.npz")
-    np.savez_compressed(out, left=left, right=right, depth=depth, gt=gt, K=K, T_cam=T_cam)
-    ok = np.isfinite(depth) & np.isfinite(gt) & (gt < 3)
-    err = np.abs(depth[ok] - gt[ok]) * 1000
-    near = ok & (gt < 1.0)                                               # the table and the parts, not the floor beyond
-    e2 = np.abs(depth[near] - gt[near]) * 1000
-    return (f"{left.shape[1]}x{left.shape[0]}, depth in {dt:.1f} s (first call includes the model load); fx {K[0, 0]:.1f}\n"
-            f"|stereo - truth| all valid: median {np.median(err):.2f} mm, 90% {np.percentile(err, 90):.2f} mm\n"
-            f"within 1 m (table + parts): median {np.median(e2):.2f} mm, 90% {np.percentile(e2, 90):.2f} mm, 99% {np.percentile(e2, 99):.1f} mm  -> {out}")
+    return left, right, gt, K, kin.camera_pose("head", q)

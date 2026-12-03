@@ -125,6 +125,8 @@ class Show(Node):
         return arr
 
     def tick(self):
+        if os.environ.get("RT758_LIVE_Q"):                 # live.py publishes the simulator's joints instead
+            return
         js = JointState()
         js.header.stamp = self.get_clock().now().to_msg()
         js.name = list(self.data["q"])

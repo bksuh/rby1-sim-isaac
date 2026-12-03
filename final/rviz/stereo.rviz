@@ -51,6 +51,13 @@ Visualization Manager:
         Value: /cam_markers
         Durability Policy: Transient Local
       Value: true
+    - Class: rviz_default_plugins/MarkerArray
+      Name: Live
+      Enabled: true
+      Topic:
+        Value: /live_markers
+        Durability Policy: Transient Local
+      Value: true
     - Class: rviz_default_plugins/PointCloud2
       Name: Stereo cloud
       Enabled: true
