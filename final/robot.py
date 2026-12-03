@@ -59,6 +59,24 @@ class Robot:
         self.off = {n: 0.0 for n in kin.ROTARY}
         self.views = []
 
+    @property
+    def obs(self):
+        return self._obs
+
+    @obs.setter
+    def obs(self, obs):
+        """The head pair renders 1280x960 for stereo depth; "head" is kept a 640x480 view (2x2 average, K scaled) for the code tuned on it, the full left eye is
+        "head_full"."""
+        if obs is not None and obs["rgb"]["head"].shape[0] == 960:
+            rgb, K = obs["rgb"]["head"], np.array(obs["K"]["head"], float)
+            obs["rgb"]["head_full"], obs["K"]["head_full"] = rgb, K
+            obs["rgb"]["head"] = rgb.reshape(480, 2, 640, 2, 3).mean(axis=(1, 3)).astype(np.uint8)
+            Kh = K.copy()
+            Kh[:2] /= 2
+            Kh[:2, 2] = (K[:2, 2] + 0.5) / 2 - 0.5
+            obs["K"]["head"] = Kh
+        self._obs = obs
+
     def q_est(self):
         return {n: v - self.off.get(n, 0.0) for n, v in self.obs["q"].items()}
 

@@ -52,8 +52,8 @@ CHAINS = {key: Chain(link) for key, link in FRAMES.items()}
 
 
 def camera_pose(key, q):
-    """T_base_camera (optical frame: x right, y down, z forward) of the camera 'head' / 'left' / 'right' for the TRUE joint values q."""
-    return CHAINS[key].pose(q) @ MOUNTS[key]
+    """T_base_camera (optical frame: x right, y down, z forward) of the camera 'head' / 'left' / 'right' (or its right eye 'head_r' ...) for the TRUE joint values q."""
+    return CHAINS[key.removesuffix("_r")].pose(q) @ MOUNTS[key]       # "<key>_r": the right eye of that stereo pair
 
 
 def project(K, T_base_cam, points):

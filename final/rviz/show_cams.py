@@ -4,6 +4,7 @@ a view frustum per camera (colour per candidate) and the held peg / socket as bo
 import json
 import math
 import os
+import sys
 
 import rclpy
 from geometry_msgs.msg import Point, TransformStamped
@@ -37,7 +38,7 @@ def quat_from_R(R):
 class Show(Node):
     def __init__(self):
         super().__init__("show_cams")
-        self.data = json.load(open(os.path.join(HERE, "scene.json")))
+        self.data = json.load(open(os.path.join(HERE, sys.argv[1] if len(sys.argv) > 1 else "scene.json")))   # stereo.json: make_stereo.py
         self.js = self.create_publisher(JointState, "joint_states", 10)
         latched = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL)
         self.mk = self.create_publisher(MarkerArray, "cam_markers", latched)
@@ -63,15 +64,17 @@ class Show(Node):
 
     def markers(self):
         arr, i = MarkerArray(), 0
-        hx, hy = W / 2 / FX * DEPTH, H / 2 / FX * DEPTH
-        corners = [(-hx, -hy, DEPTH), (hx, -hy, DEPTH), (hx, hy, DEPTH), (-hx, hy, DEPTH)]
-        for name in self.data["cams"]:
+        for name, cam in self.data["cams"].items():
             cand = name.split("_")[0]
+            fx, w, h, d = cam.get("fx", FX), cam.get("w", W), cam.get("h", H), cam.get("depth", DEPTH)
+            hx, hy = w / 2 / fx * d, h / 2 / fx * d
+            corners = [(-hx, -hy, d), (hx, -hy, d), (hx, hy, d), (-hx, hy, d)]
+            color = cam.get("color") or COLORS[cand]
             m = Marker()
             m.header.frame_id = f"cam_{name}"
             m.ns, m.id, m.type, m.action = "frustum", i, Marker.LINE_LIST, Marker.ADD
             m.scale.x = 0.002
-            m.color.r, m.color.g, m.color.b = COLORS[cand]
+            m.color.r, m.color.g, m.color.b = color
             m.color.a = 1.0
             m.pose.orientation.w = 1.0
             pts = []
@@ -88,14 +91,17 @@ class Show(Node):
             t.pose.position.z = -0.015
             t.pose.orientation.w = 1.0
             t.scale.z = 0.02
-            t.color.r, t.color.g, t.color.b = COLORS[cand]
+            t.color.r, t.color.g, t.color.b = color
             t.color.a = 1.0
-            t.text = cand
+            t.text = cam.get("label", cand)
             arr.markers.append(t)
             i += 1
-        for kind, size, col in (("socket", (0.084, 0.066, 0.039), (0.95, 0.8, 0.3)), ("peg", (0.072, 0.054, 0.021), (0.2, 0.5, 0.9))):
+        sizes = {"socket": ((0.084, 0.066, 0.039), (0.95, 0.8, 0.3)), "peg": ((0.072, 0.054, 0.021), (0.2, 0.5, 0.9))}
+        for key, part in self.data["parts"].items():
+            kind = part.get("kind", key)
+            size, col = sizes[kind]
             m = Marker()
-            m.header.frame_id = f"held_{kind}"
+            m.header.frame_id = f"held_{key}"
             m.ns, m.id, m.type, m.action = "part", i, Marker.CUBE, Marker.ADD
             m.pose.position.z = size[2] / 2
             m.pose.orientation.w = 1.0
@@ -106,7 +112,7 @@ class Show(Node):
             i += 1
             if kind == "peg":                                  # a generic pin
                 p = Marker()
-                p.header.frame_id = "held_peg"
+                p.header.frame_id = f"held_{key}"
                 p.ns, p.id, p.type, p.action = "part", i, Marker.CYLINDER, Marker.ADD
                 p.pose.position.z = 0.021 + 0.015
                 p.pose.orientation.w = 1.0
