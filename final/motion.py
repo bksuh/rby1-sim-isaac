@@ -396,3 +396,8 @@ def turn_plan(side, q, T0, kind, station, want, table=0.780):
                     if r:
                         return r, held, E_set @ held
     return None
+
+
+def hits(q, held=None, ignore=()):
+    """Collision pairs at joint values q (collide.hits with this call's ignore list)."""
+    return collide.hits(q, held, first=True, ignore=set(ignore))

@@ -1,0 +1,176 @@
+"""Shared helpers for bench scripts (the dev server's bench): joint driving with sag compensation, settling, spline playback with RViz path ribbons,
+planner calls that keep the simulator stepping, cuRobo free-space moves, obstacles from the parts' poses. One Kit per bench run."""
+import threading
+import time
+
+import numpy as np
+from scipy.spatial.transform import Rotation
+
+
+class Kit:
+    def __init__(self, bench, out):
+        import ik
+        import robot as RB
+        import rviz_live
+        from layout import PARTS
+        self.bench, self.out, self.ik, self.RB, self.rviz, self.PARTS = bench, out, ik, RB, rviz_live, PARTS
+        self.names = list(bench.names)
+        self.comp = {}
+        self.LOOP = [n for n in self.names if n.startswith(("torso", "left_arm", "right_arm"))]
+        self.ARM = {s: [n for n in self.names if n.startswith(s + "_arm")] for s in ("left", "right")}
+        self.note = ""
+        self.cu_ms, self.blocked = [], []
+
+    # ---- basics
+    def opened(self, side):
+        a, b = self.RB.FINGERS[side]
+        return {a: -0.05, b: 0.05}
+
+    def closed(self, side, width):
+        a, b = self.RB.FINGERS[side]
+        return {a: -(width / 2 - 0.015), b: width / 2 - 0.015}
+
+    def q_now(self):
+        return dict(zip(self.names, [float(v) for v in self.bench.arm.get_joint_positions()[0]]))
+
+    def true_T(self, n):
+        return np.array(self.rviz.truth([n])[n])
+
+    def _target(self, qq):
+        self.bench.arm.set_joint_position_targets(np.array([qq.get(n, self.bench.home[i]) + self.comp.get(n, 0.0) for i, n in enumerate(self.names)],
+                                                           np.float32)[None])
+
+    def drive(self, q_from, q_to, ticks, learn=0.0, ease=True):
+        for k in range(1, ticks + 1):
+            u = 0.5 - 0.5 * np.cos(np.pi * k / ticks) if ease else k / ticks
+            self._target({n: q_from.get(n, 0.0) + u * (q_to.get(n, q_from.get(n, 0.0)) - q_from.get(n, 0.0)) for n in set(q_from) | set(q_to)})
+            self.bench.advance(1)
+            if k % 8 == 0 or k == ticks:
+                self.bench.world.render()
+                self.rviz.snapshot(self.bench, note=self.note)
+        qm = self.q_now()
+        for n in self.LOOP:
+            if n in q_to:
+                self.comp[n] = float(np.clip(self.comp.get(n, 0.0) + learn * (q_to[n] - qm[n]), -0.15, 0.15))
+        return dict(q_to)
+
+    def settle(self, q, rounds=12, tol=np.radians(0.04)):
+        for _ in range(rounds):
+            self.drive(q, q, 30, learn=0.5)
+            if max(abs(q[n] - self.q_now()[n]) for n in self.LOOP if n in q) < tol:
+                break
+
+    def arrive(self, q, sides, tol=0.003, rounds=8):
+        gap = 0.0
+        for _ in range(rounds):
+            qm = self.q_now()
+            gap = max(np.linalg.norm(self.ik.ee_pose(s, qm)[:3, 3] - self.ik.ee_pose(s, q)[:3, 3]) for s in sides)
+            if gap < tol:
+                break
+            self.drive(q, q, 15, learn=0.5)
+        return gap
+
+    def wait(self, fn, *args):
+        """Run fn(*args) in a thread while the simulator keeps stepping (the robot holds its targets)."""
+        box = {}
+
+        def work():
+            try:
+                box["r"] = fn(*args)
+            except Exception as e:                                     # noqa: BLE001
+                box["e"] = e
+        th = threading.Thread(target=work, daemon=True)
+        th.start()
+        k = 0
+        while th.is_alive():
+            self.bench.advance(1)
+            k += 1
+            if k % 4 == 0:
+                self.bench.world.render()
+        if "e" in box:
+            raise box["e"]
+        return box.get("r")
+
+    def plan(self, fn, *args):
+        import motion_client
+        return self.wait(motion_client.call, fn, *args)
+
+    # ---- motion
+    def play(self, q, samples, extra):
+        tgt = dict(q)
+        sides = [s for s in ("left", "right") if samples and any(k.startswith(s + "_arm") for k in samples[0])]
+        self.rviz.write(paths={s: [self.ik.ee_pose(s, {**q, **smp})[:3, 3].round(4).tolist() for smp in samples[::3]] for s in sides}, progress=0)
+        for i, smp in enumerate(samples):
+            tgt = {**q, **smp, **extra}
+            self._target(tgt)
+            self.bench.advance(2)
+            if i % 4 == 3 or i == len(samples) - 1:
+                self.bench.world.render()
+            if i % 8 == 7:
+                self.rviz.write(progress=i // 3)
+                self.rviz.snapshot(self.bench, note=self.note)
+        self.rviz.write(paths={}, progress=0)
+        return tgt
+
+    def move(self, q, segs, extra, held=None, tmin=0.0):
+        """Waypoints {side: [q]} on one spline clock, collision checked; a part in the way blocks the motion (never driven into)."""
+        segs = {s: w for s, w in segs.items() if w}
+        if not segs:
+            return q
+        tr = self.plan("trajectory", q, segs, held, 1.0, 1.0 / 60, tmin)
+        if tr is not None:
+            return self.play(q, tr, extra)
+        hit = self.plan("last_hit")
+        if "obst_" in hit or "held_" in hit:
+            self.out.append(f"   BLOCKED: {hit}")
+            self.blocked.append(hit)
+            return q
+        return self.play(q, self.plan("trajectory", q, segs, held, 1.0, 1.0 / 60, tmin, False), extra)
+
+    def straight(self, q, side, A, B, extra, held=None, step=0.01, tmin=0.6):
+        pth = self.plan("straight", side, q, A, B, step)
+        if pth is None:
+            self.out.append(f"   no straight path for the {side} hand")
+            return q, False
+        return self.move(q, {side: pth}, extra, held, tmin), True
+
+    def go(self, q, goal, extra, held=None):
+        """Free-space move to joint values `goal` by a cuRobo path among the table, bin and parts, timed by our spline and checked again."""
+        import curobo_client
+        r = self.wait(curobo_client.plan_js, q, goal)
+        if r is None:
+            v = self.wait(curobo_client.valid, [q, {**q, **goal}])
+            self.out.append(f"   (cuRobo found no path: start {'free' if v and v[0] else 'IN COLLISION'}, goal {'free' if v and v[1] else 'IN COLLISION'})")
+            return q, False
+        names_, dt_, P, ms = r
+        wps = [{**q, **dict(zip(names_, row))} for row in P[::max(1, len(P) // 25)]] + [{**q, **dict(zip(names_, P[-1]))}]
+        self.cu_ms.append(ms)
+        q2 = self.move(q, {"left": wps, "right": wps}, extra, held)
+        return q2, q2 is not q
+
+    def go_pose(self, q, side, E, extra, held=None):
+        """Move one hand to pose E (the other hand kept where it is) by a cuRobo path: global IK for both hands, then a joint-space path."""
+        import curobo_client
+        other = "right" if side == "left" else "left"
+        goals = {f"ee_{side}": E, f"ee_{other}": self.ik.ee_pose(other, q)}
+        sol = self.wait(curobo_client.ik, q, goals)
+        if sol is None:
+            self.out.append(f"   (cuRobo IK: no pose for the {side} hand)")
+            return q, False
+        return self.go(q, {k: sol[k] for k in self.ARM["left"] + self.ARM["right"] + ["torso_1", "torso_2", "torso_3"] if k in sol}, extra, held)
+
+    def obstacles(self, ignore=()):
+        """Every part where it lies now as an obstacle (our checker and cuRobo); RViz shows each part's 6D pose."""
+        import curobo_client
+        poses = {m: self.true_T(m) for m in self.PARTS}
+        self.plan("set_obstacles", poses, list(ignore))
+        self.wait(curobo_client.scene, poses, list(ignore))
+        show, labels = {}, {}
+        for m, T in poses.items():
+            if abs(T[0, 3]) > 1.5:
+                continue
+            r_, p_, y_ = Rotation.from_matrix(T[:3, :3]).as_euler("xyz", degrees=True)
+            show[f"{m}:pose"] = T
+            labels[f"{m}:pose"] = f"{m}|({T[0, 3] * 1000:.0f},{T[1, 3] * 1000:.0f},{T[2, 3] * 1000:.0f})mm|rpy({r_:.0f},{p_:.0f},{y_:.0f})"
+        self.rviz.write(est=show, labels=labels)
+        return poses

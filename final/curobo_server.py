@@ -88,6 +88,24 @@ def main():
                 sc = scene_of(req.get("parts", {}), set(req.get("ignore", [])))
                 planner.update_world(sc)
                 res = {"ok": True, "n": len(sc.cuboid)}
+            elif req["fn"] == "valid":                                  # are these joint configurations collision free (scene + self)?
+                X = torch.tensor([[c[n] for n in names] for c in req["qs"]], device="cuda", dtype=torch.float32)
+                ok_ = planner.graph_planner.check_samples_feasibility(X)
+                res = {"ok": True, "valid": [bool(v) for v in ok_.reshape(-1).tolist()]}
+            elif req["fn"] == "ik":                                     # global IK (many GPU seeds), collision free with the scene and itself
+                q = req["q"]
+                start = JointState.from_position(torch.tensor([[q[n] for n in names]], device="cuda", dtype=torch.float32), joint_names=names)
+                goal = GoalToolPose.from_poses({k: pose(v) for k, v in req["goals"].items()})
+                t0 = time.time()
+                r_ = planner.ik_solver.solve_pose(goal, current_state=start)
+                torch.cuda.synchronize()
+                ms = (time.time() - t0) * 1000
+                if bool(r_.success.reshape(-1)[0]):
+                    js = r_.js_solution
+                    jn = list(js.joint_names or names)
+                    res = {"ok": True, "names": jn, "q": js.position.reshape(-1, len(jn))[0].cpu().numpy().round(6).tolist(), "ms": ms}
+                else:
+                    res = {"ok": False, "ms": ms}
             elif req["fn"] == "plan_js":                                # to a joint configuration (the next leg starts exactly there)
                 q, g = req["q"], req["goal"]
                 start = JointState.from_position(torch.tensor([[q[n] for n in names]], device="cuda", dtype=torch.float32), joint_names=names)
@@ -102,7 +120,12 @@ def main():
                     res = {"ok": True, "names": jn, "dt": float(traj.dt.reshape(-1)[0].item()),
                            "pos": traj.position.reshape(-1, len(jn)).cpu().numpy().round(6).tolist(), "ms": ms}
                 else:
-                    res = {"ok": False, "ms": ms, "status": str(getattr(out, "status", None))}
+                    st = getattr(out, "status", None)
+                    try:
+                        cs = planner.trajopt_solver.check_constraints(start) if hasattr(planner, "trajopt_solver") else None
+                    except Exception:                                   # noqa: BLE001
+                        cs = None
+                    res = {"ok": False, "ms": ms, "status": f"{st}; start check {cs}"}
             elif req["fn"] == "plan":
                 q = req["q"]
                 start = JointState.from_position(torch.tensor([[q[n] for n in names]], device="cuda", dtype=torch.float32), joint_names=names)

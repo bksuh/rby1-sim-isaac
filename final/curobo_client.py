@@ -57,9 +57,28 @@ def plan(q, goals, attempts=4):
     return r["names"], r["dt"], np.array(r["pos"]), r["ms"]
 
 
-def plan_js(q, goal, attempts=4):
-    """Collision-free path from joint values q to the joint values goal (joints not named keep q): (names, dt, positions, ms) or None."""
+LAST = {}
+
+
+def plan_js(q, goal, attempts=8):
+    """Collision-free path from joint values q to the joint values goal (joints not named keep q): (names, dt, positions, ms) or None (LAST: why)."""
     r = _call({"fn": "plan_js", "q": {k: float(v) for k, v in q.items()}, "goal": {k: float(v) for k, v in goal.items()}, "attempts": attempts})
+    LAST.clear()
+    LAST.update(r)
     if not r.get("ok"):
         return None
     return r["names"], r["dt"], np.array(r["pos"]), r["ms"]
+
+
+def ik(q, goals):
+    """Joint values reaching the tool poses goals {"ee_left": 4x4, "ee_right": 4x4} (global, collision free), or None. q seeds the locked joints."""
+    r = _call({"fn": "ik", "q": {k: float(v) for k, v in q.items()}, "goals": {k: np.asarray(v).tolist() for k, v in goals.items()}})
+    if not r.get("ok"):
+        return None
+    return dict(zip(r["names"], r["q"]))
+
+
+def valid(qs):
+    """[bool]: each joint configuration (dict) collision free for cuRobo (scene and self)?"""
+    r = _call({"fn": "valid", "qs": [{k: float(v) for k, v in c.items()} for c in qs]})
+    return r.get("valid")
