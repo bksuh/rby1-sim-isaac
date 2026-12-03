@@ -136,7 +136,7 @@ class Kit:
             return self.play(q, tr, extra)
         hit = self.plan("last_hit")
         if "obst_" in hit or "held_" in hit:
-            self.out.append(f"   BLOCKED: {hit}")
+            self.out.append(f"   BLOCKED [{self.note}]: {hit}")
             self.blocked.append(hit)
             return q
         return self.play(q, self.plan("trajectory", q, segs, held, self.VMAX, 1.0 / 60, tmin, False), extra)

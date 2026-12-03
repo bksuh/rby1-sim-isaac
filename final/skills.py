@@ -27,7 +27,7 @@ SNAPS = []                                             # (label, {camera: rgb}) 
 def snap(robot, label):
     SNAPS.append((f"t{robot.obs['time']:.1f}_{label}", {k: v.copy() for k, v in robot.obs["rgb"].items()}))
 BIN = {"right": (0.70, -0.07, 1.00), "left": (0.70, 0.07, 1.00)}       # above the bin (inner X 0.60-0.81, Y +-0.17), each hand on its half
-SLOTS = {"left": (0.675, 0.07), "right": (0.675, -0.07)}      # the two bin slots (opening up, long side 84 mm along base x): RViz guides and placing both use these
+SLOTS = {"left": (0.675, 0.042), "left2": (0.675, 0.126), "right": (0.675, -0.042), "right2": (0.675, -0.126)}   # four bin slots in one row, 18 mm apart      # the two bin slots (opening up, long side 84 mm along base x): RViz guides and placing both use these
 
 
 Z_SAFE = 1.03                   # [m] ee height for travelling with the tool down: fingertips ~13 cm lower, 4 cm over the tallest resting part (a socket on its side, 84 mm)
