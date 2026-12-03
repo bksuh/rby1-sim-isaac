@@ -8,7 +8,8 @@ import rclpy
 from geometry_msgs.msg import Point
 from rclpy.node import Node
 from rclpy.qos import DurabilityPolicy, QoSProfile
-from sensor_msgs.msg import JointState
+from sensor_msgs.msg import JointState, PointCloud2, PointField
+from std_msgs.msg import Header
 from visualization_msgs.msg import Marker, MarkerArray
 
 from show_cams import quat_from_R
@@ -31,6 +32,8 @@ class Live(Node):
         self.js = self.create_publisher(JointState, "joint_states", 10)
         self.mk = self.create_publisher(MarkerArray, "live_markers", QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL))
         self.stamp, self.data = None, {}
+        self.cloud_pub = self.create_publisher(PointCloud2, "stereo_cloud", QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL))
+        self.cloud_stamp = None
         self.create_timer(0.1, self.tick)
 
     def marker(self, ns, i, typ, color, a=1.0):
@@ -90,6 +93,18 @@ class Live(Node):
             if st != self.stamp:
                 self.data, self.stamp = json.load(open(PATH)), st
                 self.mk.publish(self.markers())
+        except (OSError, ValueError):
+            pass
+        cpath = os.path.join(os.path.dirname(PATH), "cloud.npy")
+        try:
+            st = os.stat(cpath).st_mtime
+            if st != self.cloud_stamp:
+                import numpy as np
+                pts = np.load(cpath)
+                self.cloud_stamp = st
+                fields = [PointField(name=n, offset=4 * i, datatype=PointField.FLOAT32, count=1) for i, n in enumerate(("x", "y", "z", "rgb"))]
+                self.cloud_pub.publish(PointCloud2(header=Header(frame_id="base", stamp=self.get_clock().now().to_msg()), height=1, width=len(pts), fields=fields,
+                                                   is_bigendian=False, point_step=16, row_step=16 * len(pts), data=pts.astype(np.float32).tobytes(), is_dense=True))
         except (OSError, ValueError):
             pass
         q = self.data.get("q")

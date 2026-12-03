@@ -29,14 +29,15 @@ def run(bench, job):
             f"within 1 m (table + parts): median {np.median(e2):.2f} mm, 90% {np.percentile(e2, 90):.2f} mm, 99% {np.percentile(e2, 99):.1f} mm  -> {out}")
 
 
-def capture(bench, q_set):
-    """Robot set (not driven) to q_set, the head pair rendered: (left, right, ground-truth depth, K, T_cam of the left eye)."""
+def capture(bench, q_set=None):
+    """The head pair rendered, the robot first set (not driven) to q_set if given (None: as it stands): (left, right, ground-truth depth, K, T_cam of the left eye)."""
     import kin
     names = list(bench.names)
-    full = np.array([q_set.get(n, bench.home[k]) for k, n in enumerate(names)], np.float32)[None]
-    bench.arm.set_joint_positions(full)
-    bench.arm.set_joint_position_targets(full)
-    bench.arm.set_joint_velocities(np.zeros_like(full))
+    if q_set is not None:
+        full = np.array([q_set.get(n, bench.home[k]) for k, n in enumerate(names)], np.float32)[None]
+        bench.arm.set_joint_positions(full)
+        bench.arm.set_joint_position_targets(full)
+        bench.arm.set_joint_velocities(np.zeros_like(full))
     cams = [bench.cameras[k] for k in ("head", "head_r")]
     for c in cams:
         c.add_distance_to_image_plane_to_frame()

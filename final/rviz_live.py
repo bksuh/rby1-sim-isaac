@@ -49,3 +49,17 @@ def snapshot(bench, est=None, note=None, targets=None):
     if targets is not None:
         kw["targets"] = {k: np.asarray(v).tolist() for k, v in targets.items()}
     write(**kw)
+
+
+def cloud(depth, rgb, K, T_cam, step=2, zmax=1.5):
+    """A stereo look as coloured base-frame points for RViz (/stereo_cloud via rviz/live.py): every `step`-th pixel, float32 (x, y, z, rgb packed)."""
+    v, u = np.mgrid[0:depth.shape[0]:step, 0:depth.shape[1]:step]
+    z = depth[v, u]
+    ok = np.isfinite(z) & (z > 0.05) & (z < zmax)
+    u, v, z = u[ok], v[ok], z[ok]
+    p = np.stack([(u - K[0, 2]) * z / K[0, 0], (v - K[1, 2]) * z / K[1, 1], z], 1) @ T_cam[:3, :3].T + T_cam[:3, 3]
+    c = rgb[v, u].astype(np.uint32)
+    packed = ((c[:, 0] << 16) | (c[:, 1] << 8) | c[:, 2]).view(np.float32)
+    path = os.path.join(os.path.dirname(PATH), "cloud.npy")
+    np.save(path + ".tmp.npy", np.column_stack([p.astype(np.float32), packed]))
+    os.replace(path + ".tmp.npy", path)

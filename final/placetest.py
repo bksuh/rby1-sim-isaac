@@ -183,6 +183,7 @@ def run(bench, job):
         K = np.asarray(bench.cameras["head"].get_intrinsics_matrix(), float)
         T_cam = kin.camera_pose("head", q_now())
         depth = stereo_client.depth(left, right, K, STEREO["head"])
+        rviz_live.cloud(depth, left, K, T_cam)
         kind = n.rsplit("_", 1)[1]
         m = cv2.erode(vision.masks(left)[kind], np.ones((5, 5), np.uint8)) > 0
         shape_ = n.split("_")[0]
@@ -274,6 +275,7 @@ def run(bench, job):
         K = np.asarray(bench.cameras["left"].get_intrinsics_matrix(), float)
         T_cam = kin.camera_pose("left", q_now())
         depth = stereo_client.depth(a_, b_, K, STEREO["left"])
+        rviz_live.cloud(depth, a_, K, T_cam)
         m = cv2.erode(vision.masks(a_)["peg"], np.ones((3, 3), np.uint8)) > 0
         shape_ = n.split("_")[0]
         res = []
@@ -290,6 +292,71 @@ def run(bench, job):
         Tt = true_T(n)
         margin_ = (res[1][1] - rms) * 1000 if len(res) > 1 else float("nan")
         looks.append(f"wrist look {n}: {npts} pts, rms {rms * 1000:.2f} mm (turn margin {margin_:.2f} mm), off the truth {np.round((T[:3, 3] - Tt[:3, 3]) * 1000, 2)} mm / "
+                     f"{np.degrees(np.arccos(np.clip((np.trace(T[:3, :3].T @ Tt[:3, :3]) - 1) / 2, -1, 1))):.2f} deg")
+        return T, q
+
+    def show_look(n, q, T_pred, held):
+        """The right hand holds the peg up ~45 cm in front of the head, its pin tilted 45 deg towards the camera (pin end, key and plate face all seen); head stereo
+        + CAD ICP from T_pred (keyed: both turns, the lower residual wins). Nothing goes near the table. Returns (T or None, q)."""
+        import cv2
+        import stereo6d
+        import stereo_client
+        import vision
+        from rig import STEREO
+        cam = kin.camera_pose("head", q)[:3, 3]
+        sol = None
+        for dx, dy, dz in ((0.30, -0.06, -0.30), (0.32, -0.12, -0.28), (0.26, 0.0, -0.32), (0.34, -0.08, -0.22)):
+            P = cam + np.array([dx, dy, dz])
+            w = (cam - P) / np.linalg.norm(cam - P)                           # towards the camera
+            h = np.cross(w, [0, 0, 1.0])
+            h /= np.linalg.norm(h)
+            for tilt_side in (1.0, -1.0):
+                z = np.cos(np.radians(45)) * w + tilt_side * np.sin(np.radians(45)) * np.cross(h, w)
+                z /= np.linalg.norm(z)
+                for roll in np.radians(range(0, 360, 30)):
+                    x0 = np.cross(z, h)
+                    x0 /= np.linalg.norm(x0)
+                    x = np.cos(roll) * x0 + np.sin(roll) * np.cross(z, x0)
+                    Tp = np.eye(4)
+                    Tp[:3, :3] = np.column_stack([x, np.cross(z, x), z])
+                    Tp[:3, 3] = P - z * (skills.PLATE / 2)
+                    s_ = ik.solve("right", Tp @ inv(held), q)
+                    if s_ is not None:
+                        sol, P_look = s_, P
+                        break
+                if sol:
+                    break
+            if sol:
+                break
+        if sol is None:
+            looks.append("show look: no right-arm pose shows the peg to the head")
+            return None, q
+        q = drive(q, {**q, **sol}, 150)
+        q = drive(q, {**q, **aim_head(P_look, q)}, 40)
+        bench.advance(30)
+        for _ in range(6):
+            bench.world.render()
+        a_, b_ = (np.ascontiguousarray(bench.cameras[k].get_rgba()[:, :, :3]) for k in ("head", "head_r"))
+        K = np.asarray(bench.cameras["head"].get_intrinsics_matrix(), float)
+        T_cam = kin.camera_pose("head", q_now())
+        depth = stereo_client.depth(a_, b_, K, STEREO["head"])
+        rviz_live.cloud(depth, a_, K, T_cam)
+        m = cv2.erode(vision.masks(a_)["peg"], np.ones((5, 5), np.uint8)) > 0
+        T_pred = ik.ee_pose("right", q_now()) @ held
+        shape_ = n.split("_")[0]
+        res = []
+        for H in ((np.eye(4), np.diag([-1.0, -1.0, 1.0, 1.0])) if shape_ == "keyed" else (np.eye(4),)):
+            r_ = stereo6d.track(depth, m, K, T_cam, shape_, "peg", T_pred @ H, near=0.012)
+            if r_[0] is not None:
+                res.append(r_)
+        if not res:
+            looks.append(f"show look: too few peg points ({int(m.sum())} mask px)")
+            return None, q
+        res.sort(key=lambda r_: r_[1])
+        T, rms, npts = res[0]
+        Tt = true_T(n)
+        margin_ = (res[1][1] - rms) * 1000 if len(res) > 1 else float("nan")
+        looks.append(f"show look {n}: {npts} pts, rms {rms * 1000:.2f} mm (turn margin {margin_:.2f} mm), off the truth {np.round((T[:3, 3] - Tt[:3, 3]) * 1000, 2)} mm / "
                      f"{np.degrees(np.arccos(np.clip((np.trace(T[:3, :3].T @ Tt[:3, :3]) - 1) / 2, -1, 1))):.2f} deg")
         return T, q
 
@@ -367,7 +434,7 @@ def run(bench, job):
                 q = follow(q, p_over, clr, 8)
             else:
                 settle(q)
-                T_l, q = wrist_look(n, q, ik.ee_pose("right", q_now()) @ held)
+                T_l, q = (wrist_look(n, q, ik.ee_pose("right", q_now()) @ held) if job.get("look") == "wrist" else show_look(n, q, ik.ee_pose("right", q_now()) @ held, held))
                 if T_l is not None:
                     held = inv(ik.ee_pose("right", q_now())) @ T_l
                 E_cur = ik.ee_pose("right", q)
