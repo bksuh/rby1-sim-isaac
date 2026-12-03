@@ -1,10 +1,14 @@
 """Shared helpers for bench scripts (the dev server's bench): joint driving with sag compensation, settling, spline playback with RViz path ribbons,
 planner calls that keep the simulator stepping, cuRobo free-space moves, obstacles from the parts' poses. One Kit per bench run."""
+import pathlib
 import threading
 import time
 
 import numpy as np
 from scipy.spatial.transform import Rotation
+
+
+ABORT = pathlib.Path(__file__).with_name(".abort")   # touch this file to stop the running bench job at its next step
 
 
 class Kit:
@@ -20,6 +24,12 @@ class Kit:
         self.ARM = {s: [n for n in self.names if n.startswith(s + "_arm")] for s in ("left", "right")}
         self.note = ""
         self.cu_ms, self.blocked = [], []
+        ABORT.unlink(missing_ok=True)
+
+    def check(self):
+        if ABORT.exists():
+            ABORT.unlink(missing_ok=True)
+            raise RuntimeError("aborted (.abort)")
 
     # ---- basics
     def opened(self, side):
@@ -45,6 +55,7 @@ class Kit:
             u = 0.5 - 0.5 * np.cos(np.pi * k / ticks) if ease else k / ticks
             self._target({n: q_from.get(n, 0.0) + u * (q_to.get(n, q_from.get(n, 0.0)) - q_from.get(n, 0.0)) for n in set(q_from) | set(q_to)})
             self.bench.advance(1)
+            self.check()
             if k % 8 == 0 or k == ticks:
                 self.bench.world.render()
                 self.rviz.snapshot(self.bench, note=self.note)
@@ -87,6 +98,7 @@ class Kit:
             k += 1
             if k % 4 == 0:
                 self.bench.world.render()
+        self.check()
         if "e" in box:
             raise box["e"]
         return box.get("r")
@@ -104,6 +116,7 @@ class Kit:
             tgt = {**q, **smp, **extra}
             self._target(tgt)
             self.bench.advance(2)
+            self.check()
             if i % 4 == 3 or i == len(samples) - 1:
                 self.bench.world.render()
             if i % 8 == 7:
