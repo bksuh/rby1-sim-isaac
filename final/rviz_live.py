@@ -16,7 +16,7 @@ def write(**kw):
         data = {}
     data.update({k: (v.tolist() if isinstance(v, np.ndarray) else v) for k, v in kw.items()})
     tmp = PATH + ".tmp"
-    json.dump(data, open(tmp, "w"))
+    json.dump(data, open(tmp, "w"), default=lambda o: np.asarray(o).tolist())       # numpy anywhere in the structure
     os.replace(tmp, PATH)
 
 

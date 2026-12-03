@@ -65,7 +65,7 @@ class Live(Node):
             t = self.marker("slot_label", i, Marker.TEXT_VIEW_FACING, GREEN)
             t.pose.position.x, t.pose.position.y, t.pose.position.z = x, y, z + 0.27
             t.scale.z = 0.02
-            t.text = f"{name} slot"
+            t.text = f"{name}_slot"
             arr.markers.append(t)
             i += 1
         labels = self.data.get("labels", {})
@@ -89,14 +89,49 @@ class Live(Node):
                     t = self.marker("est_label", i, Marker.TEXT_VIEW_FACING, (1.0, 1.0, 1.0) if not labels[name].startswith("unknown") else (1.0, 0.5, 0.2))
                     t.pose.position.x, t.pose.position.y, t.pose.position.z = T[0][3], T[1][3], T[2][3] + 0.09
                     t.scale.z = 0.016
-                    t.text = labels[name]
+                    t.text = labels[name].replace(", ", ",").replace(" ", "_")     # RViz2 spreads words apart on spaces
                     arr.markers.append(t)
                     i += 1
+        prog = int(self.data.get("progress", 0))
+        for side, pts in self.data.get("paths", {}).items():               # planned hand paths, Tesla style: a ribbon ahead, the travelled part grey
+            if len(pts) < 2:
+                continue
+            base = (0.1, 0.8, 1.0) if side == "left" else (1.0, 0.45, 0.9)
+            m = self.marker("path", i, Marker.LINE_STRIP, base, 0.9)
+            m.scale.x = 0.008
+            from std_msgs.msg import ColorRGBA
+            for k, (x, y, z) in enumerate(pts):
+                m.points.append(Point(x=float(x), y=float(y), z=float(z)))
+                u = k / (len(pts) - 1)
+                if k < prog:
+                    m.colors.append(ColorRGBA(r=0.45, g=0.45, b=0.45, a=0.5))
+                else:
+                    m.colors.append(ColorRGBA(r=base[0] * (1 - 0.5 * u) + 0.5 * u, g=base[1], b=base[2] * (1 - 0.3 * u), a=0.95))
+            arr.markers.append(m)
+            i += 1
+            for k in range(0, len(pts), max(1, len(pts) // 8)):            # waypoint beads
+                b_ = self.marker("path_wp", i, Marker.SPHERE, base, 0.8 if k >= prog else 0.25)
+                b_.pose.position.x, b_.pose.position.y, b_.pose.position.z = pts[k]
+                b_.scale.x = b_.scale.y = b_.scale.z = 0.014
+                arr.markers.append(b_)
+                i += 1
+            g_ = self.marker("path_goal", i, Marker.SPHERE, (0.2, 1.0, 0.3), 0.9)
+            g_.pose.position.x, g_.pose.position.y, g_.pose.position.z = pts[-1]
+            g_.scale.x = g_.scale.y = g_.scale.z = 0.025
+            arr.markers.append(g_)
+            i += 1
+        for name, (x, y, z) in self.data.get("stations", {}).items():      # turning stations
+            c = self.marker("station", i, Marker.CYLINDER, (0.2, 0.9, 1.0), 0.35)
+            c.pose.position.x, c.pose.position.y, c.pose.position.z = x, y, z + 0.001
+            c.scale.x = c.scale.y = 0.06
+            c.scale.z = 0.002
+            arr.markers.append(c)
+            i += 1
         if self.data.get("note"):
             t = self.marker("note", i, Marker.TEXT_VIEW_FACING, (1.0, 1.0, 1.0))
             t.pose.position.x, t.pose.position.y, t.pose.position.z = 0.3, 0.0, 1.7
             t.scale.z = 0.04
-            t.text = self.data["note"]
+            t.text = self.data["note"].replace(" ", "_")
             arr.markers.append(t)
         return arr
 

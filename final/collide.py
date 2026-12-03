@@ -14,6 +14,8 @@ URDF = str(Path(__file__).resolve().parent / "rviz" / "rby1_abs.urdf")
 MODEL = pin.buildModelFromUrdf(URDF)
 GEOM = pin.buildGeomFromUrdf(MODEL, URDF, pin.GeometryType.VISUAL, [])
 for _o in GEOM.geometryObjects:
+    if _o.name.startswith(("link_torso_5", "link_head")):               # trunk and head keep their real meshes: their hulls bridge the shoulders and the arms
+        continue                                                        # would "hit" them in poses that are free
     _o.geometry.buildConvexRepresentation(False)
     _o.geometry = _o.geometry.convex
 _QI = {n: MODEL.joints[MODEL.getJointId(n)].idx_q for n in MODEL.names[1:] if MODEL.joints[MODEL.getJointId(n)].nq == 1}
@@ -39,7 +41,14 @@ ENV += [_box("bin_near", (0.006, _dy, 0.046), _T(_bx - _dx / 2 + 0.003, _by, TAB
         _box("bin_right", (_dx, 0.006, 0.046), _T(_bx, _by - _dy / 2 + 0.003, TABLE + 0.023))]
 EE_JOINT = {s: MODEL.getJointId(f"{s}_arm_6") for s in ("left", "right")}
 EE_FRAME = {s: MODEL.frames[MODEL.getFrameId(f"ee_{s}")].placement for s in ("left", "right")}     # ee frame in the arm_6 joint frame
-HELD = {s: _box(f"held_{s}", (0.01, 0.01, 0.01), np.eye(4), EE_JOINT[s]) for s in ("left", "right")}
+HELD = {s: {k: _box(f"held_{s}_{k}", sz, np.eye(4), EE_JOINT[s]) for k, sz in (("socket", (0.084, 0.066, 0.039)), ("peg", (0.072, 0.054, 0.051)))}
+        for s in ("left", "right")}                                     # one box per kind per hand (fixed shapes: only placements change between calls)
+PARTS_ALL = ["d_flat", "dual", "keyed", "round", "square"]
+FAR = np.eye(4)
+FAR[:3, 3] = (5.0, 5.0, -5.0)
+OBST = {f"{sh}_{k}": _box(f"obst_{sh}_{k}", sz, FAR) for sh in PARTS_ALL
+        for k, sz in (("socket", (0.084, 0.066, 0.039)), ("peg", (0.072, 0.054, 0.051)))}    # every part on the table / in the bin, as a box (set_obstacles)
+CENTRE = {"socket": 0.0195, "peg": 0.0255}                              # box centre above the part origin along its z
 
 
 def _ids(prefixes):
@@ -50,38 +59,60 @@ ARM = {s: _ids((f"link_{s}_arm_3", f"link_{s}_arm_4", f"link_{s}_arm_5", f"link_
        for s in ("left", "right")}
 UPPER = {s: _ids((f"link_{s}_arm_3", f"link_{s}_arm_4", f"link_{s}_arm_5")) for s in ("left", "right")}       # kept off the table / bin
 TRUNK = _ids(("link_torso_5", "link_head"))
-PAIRS = ([(a, b) for a in ARM["left"] + [HELD["left"]] for b in ARM["right"] + [HELD["right"]]]
+HELD_IDS = {s: list(HELD[s].values()) for s in HELD}
+PAIRS = ([(a, b) for a in ARM["left"] + HELD_IDS["left"] for b in ARM["right"] + HELD_IDS["right"]]
          + [(a, b) for s in ("left", "right") for a in ARM[s][:3] for b in TRUNK]
-         + [(a, b) for s in ("left", "right") for a in UPPER[s] for b in ENV])
+         + [(a, b) for s in ("left", "right") for a in UPPER[s] for b in ENV]
+         + [(a, b) for s in ("left", "right") for a in ARM[s] + HELD_IDS[s] for b in OBST.values()])
 for a, b in PAIRS:
     GEOM.addCollisionPair(pin.CollisionPair(a, b))
 DATA, GDATA = MODEL.createData(), pin.GeometryData(GEOM)
-_HELD_PAIRS = {s: [k for k, cp in enumerate(GEOM.collisionPairs) if HELD[s] in (cp.first, cp.second)] for s in ("left", "right")}
+_HELD_PAIRS = {(s, k): [i for i, cp in enumerate(GEOM.collisionPairs) if HELD[s][k] in (cp.first, cp.second)] for s in HELD for k in HELD[s]}
+_OBST_PAIRS = {n: [i for i, cp in enumerate(GEOM.collisionPairs) if g in (cp.first, cp.second)] for n, g in OBST.items()}
+_PLACED = set()
 
 
-def hits(q, held=None, first=False):
-    """Colliding pairs at joint values q (dict). held {side: (T part in the ee frame, box size)}; a side not in held carries nothing."""
+def set_obstacles(poses):
+    """Where the parts are now: {part name: 4x4 pose (origin at the back / bottom face, z along the mating axis)}; parts not given are removed."""
+    _PLACED.clear()
+    for n, g in OBST.items():
+        if n in poses:
+            kind = n.rsplit("_", 1)[1]
+            GEOM.geometryObjects[g].placement = pin.SE3(np.asarray(poses[n], float) @ np.array([[1, 0, 0, 0], [0, 1, 0, 0], [0, 0, 1, CENTRE[kind]], [0, 0, 0, 1.0]]))
+            _PLACED.add(n)
+        else:
+            GEOM.geometryObjects[g].placement = pin.SE3(FAR)
+    return len(_PLACED)
+
+
+def hits(q, held=None, first=False, ignore=()):
+    """Colliding pairs at joint values q (dict). held {side: (T box centre in the ee frame, box size)}: a side not in held carries nothing; ignore: part names
+    left out (the one being grasped, the socket being filled)."""
     held = held or {}
     qv = pin.neutral(MODEL)
     for n, i in _QI.items():
         if n in q:
             qv[i] = q[n]
     for s in ("left", "right"):
-        on = s in held
-        for k in _HELD_PAIRS[s]:
-            GDATA.activateCollisionPair(k) if on else GDATA.deactivateCollisionPair(k)
-        if on:
+        hk = None
+        if s in held:
             T, size = held[s]
-            GEOM.geometryObjects[HELD[s]].placement = EE_FRAME[s] * pin.SE3(np.asarray(T, float))
-            GEOM.geometryObjects[HELD[s]].geometry = hppfcl.Box(*size)
-    GDATA_ = pin.GeometryData(GEOM) if held else GDATA                  # a changed held box needs fresh geometry data
-    for s in ("left", "right"):
-        for k in _HELD_PAIRS[s]:
-            GDATA_.activateCollisionPair(k) if s in held else GDATA_.deactivateCollisionPair(k)
-    pin.computeCollisions(MODEL, DATA, GEOM, GDATA_, qv, first)
+            hk = "socket" if abs(size[0] - 0.084) < 1e-3 else "peg"
+            GEOM.geometryObjects[HELD[s][hk]].placement = EE_FRAME[s] * pin.SE3(np.asarray(T, float))
+        for k in HELD[s]:
+            for i in _HELD_PAIRS[(s, k)]:
+                GDATA.activateCollisionPair(i) if k == hk else GDATA.deactivateCollisionPair(i)
+    for n, idx in _OBST_PAIRS.items():
+        on = n in _PLACED and n not in ignore
+        for i in idx:
+            GDATA.activateCollisionPair(i) if on else GDATA.deactivateCollisionPair(i)
+    for r in GDATA.collisionResults:                                    # results are not reset for pairs the solver skips: clear them all first
+        r.clear()
+    pin.computeCollisions(MODEL, DATA, GEOM, GDATA, qv, first)
     out = []
+    active = GDATA.activeCollisionPairs
     for k, cp in enumerate(GEOM.collisionPairs):
-        if GDATA_.collisionResults[k].isCollision():
+        if active[k] and GDATA.collisionResults[k].isCollision():          # a switched-off pair keeps its last result: skip it
             out.append(f"{GEOM.geometryObjects[cp.first].name} | {GEOM.geometryObjects[cp.second].name}")
             if first:
                 break

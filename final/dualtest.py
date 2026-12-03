@@ -39,12 +39,9 @@ def run(bench, job):
     SLOT = {"left": (0.665, 0.085), "right": (0.665, -0.085)}       # the slot on each arm's side of the bin
     keep = {f"{sh}_{k}" for sh in SHAPES for k in ("socket", "peg")}
     if full:                                                               # all ten parts as the seed lays them; the two easiest sets by priority whose socket
-        def rest_ok(sh):                                                   # lies opening up and peg pin down (the only rests handled so far)
-            Ts, Tp = (np.array(rviz_live.truth([f"{sh}_{k}"])[f"{sh}_{k}"]) for k in ("socket", "peg"))
-            return Ts[2, 2] > 0.9 and Tp[2, 2] < -0.9
         bench.advance(60)
-        pri = [sh for sh in ("square", "round", "keyed", "d_flat") if rest_ok(sh)]
-        out.append(f"full layout: easy sets by priority {pri} (of square, round, keyed, d_flat)")
+        pri = ["square", "round", "keyed"]                                 # ponytail: the truth names the shapes; on the robot: what the scan / bin look shows
+        out.append(f"full layout: target sets {pri[:2]} (priority square, round, keyed; dual never)")
         SHAPES = tuple(pri[:2])
         keep = {f"{sh}_{k}" for sh in SHAPES for k in ("socket", "peg")}
     for k, n in enumerate(p for p in PARTS if p not in keep and not full):
@@ -151,14 +148,21 @@ def run(bench, job):
             drive(q, q, 15, learn=0.5)
         return gap
 
+    def obstacles(ignore=()):
+        """Every part where it lies now as an obstacle for the planner; `ignore`: the ones the next motions may touch."""
+        plan("set_obstacles", {m: true_T(m) for m in PARTS}, list(ignore))    # ponytail: truth poses; on the robot, the latest scan / looks
+
     def true_T(n):
         return np.array(rviz_live.truth([n])[n])
 
     ARM = {s: [n for n in names if n.startswith(s + "_arm")] for s in ("left", "right")}
 
     def play(q, samples, extra):
-        """Stream a sampled trajectory (60 Hz) to the drives, the sag compensation held fixed while moving."""
+        """Stream a sampled trajectory (60 Hz) to the drives, the sag compensation held fixed while moving. RViz: the hands' planned paths as ribbons ahead of
+        the robot, the part behind the hand greyed out as it is travelled."""
         tgt = dict(q)
+        sides_ = [s_ for s_ in ("left", "right") if any(k.startswith(s_ + "_arm") for k in samples[0])] if samples else []
+        rviz_live.write(paths={s_: [ik.ee_pose(s_, {**q, **smp})[:3, 3].round(4).tolist() for smp in samples[::3]] for s_ in sides_}, progress=0)
         for i, smp in enumerate(samples):
             tgt = {**q, **smp, **extra}
             bench.arm.set_joint_position_targets(np.array([tgt.get(n, bench.home[k]) + comp.get(n, 0.0) for k, n in enumerate(names)], np.float32)[None])
@@ -166,7 +170,9 @@ def run(bench, job):
             if i % 4 == 3 or i == len(samples) - 1:
                 bench.world.render()
             if i % 8 == 7:
+                rviz_live.write(progress=i // 3)
                 rviz_live.snapshot(bench, note=notes["note"])
+        rviz_live.write(paths={}, progress=0)
         return tgt
 
     def move(q, segs, extra, held=None, tmin=0.0):
@@ -177,7 +183,26 @@ def run(bench, job):
         tr = plan("trajectory", q, segs, held, 1.0, 1.0 / 60, tmin)
         if tr is not None:
             return play(q, tr, extra)
-        out.append(f"   (spline between checked waypoints touches: {plan('last_hit')}; played as the waypoints were checked)")
+        hit = plan("last_hit")
+        if "obst_" in hit:                                                 # a part on the table in the way: over it, at a safe height, then on
+            via = {}
+            for s_, w in segs.items():
+                A, B = ik.ee_pose(s_, q), ik.ee_pose(s_, w[-1])
+                pts, qq = [], dict(q)
+                for E in (A, B):
+                    E = E.copy()
+                    E[2, 3] = max(E[2, 3], 1.0)
+                    sol = ik.solve(s_, E, qq, margin=0.01, iters=400)
+                    if sol is None:
+                        break
+                    qq = {**qq, **sol}
+                    pts.append(qq)
+                via[s_] = pts + w if len(pts) == 2 else w
+            tr = plan("trajectory", q, via, held, 1.0, 1.0 / 60, tmin)
+            if tr is not None:
+                out.append(f"   (went over a part: {hit})")
+                return play(q, tr, extra)
+        out.append(f"   (spline between checked waypoints touches: {hit}; played as the waypoints were checked)")
         return play(q, plan("trajectory", q, segs, held, 1.0, 1.0 / 60, tmin, False), extra)   # ponytail: the hulls are generous; denser waypoints if this shows up a lot
 
 
@@ -248,6 +273,76 @@ def run(bench, job):
         Rt[:3, :3] = Rotation.from_euler("z", turn).as_matrix()
         return Ts @ M @ Rt
 
+    # ---- parts that do not lie the way the bin flow needs: turned at a station first (sockets opening up, pegs pin down)
+    PARK = {s_: {k: v for k, v in RB.SCAN.items() if k.startswith(s_ + "_arm")} for s_ in ("left", "right")}
+
+    def rest_of(n):
+        z = est[n][2, 2]
+        return "up" if z > 0.9 else "down" if z < -0.9 else "side"
+
+    def turn_part(n, side, want):
+        """One 90 deg turn of part n at a free station by arm `side` (the other parked); est[n] measured again afterwards."""
+        nonlocal q
+        kind = n.rsplit("_", 1)[1]
+        others = {m: true_T(m) for m in PARTS if m != n}                    # ponytail: the truth tells where the other parts lie; on the robot: the scan
+        from layout import PICKUP
+        xmin, xmax, ymin, ymax = PICKUP[kind]                             # the layout fills 5 of the zone's 2 x 3 cells: the empty one is the station
+        cells = [(xmin + 0.075 + 0.15 * (c // 3), ymin + 0.055 + 0.11 * (c % 3)) for c in range(6)]
+        free = [c for c in cells if all(abs(T_[0, 3] - c[0]) > 0.06 or abs(T_[1, 3] - c[1]) > 0.045 for T_ in others.values())]
+        free.sort(key=lambda c: np.hypot(*(np.array(c) - est[n][:2, 3])))
+        obstacles([n])
+        r = None
+        for st in free:
+            r = plan("turn_plan", side, q, est[n], kind, st, want)
+            if r:
+                break
+        if r is None:
+            out.append(f"   {n}: no turn plan at a free station ({len(free)} free)")
+            return False
+        (start, legs_), held, T_after = r
+        other = "right" if side == "left" else "left"
+        notes["note"] = f"{side}: turn {n} -> {want} at station ({st[0]:.2f}, {st[1]:+.2f})"
+        rviz_live.write(stations={"station": [st[0], st[1], TABLE]}, targets={f"{n}:turned": T_after})
+        op, cl = opened(side), closed(side, grasp.WIDTH[kind][grasp.top_grasp(kind, est[n])[1]])
+        q = move(q, {other: [{**q, **PARK[other]}]}, {})
+        q = move(q, {side: [start]}, op)
+        comp.clear()
+        settle(q, rounds=3)
+        q = move(q, {side: legs_[0]}, op, tmin=1.0)
+        arrive(q, [side])
+        q = drive(q, {**q, **cl}, 25)
+        bench.advance(40)
+        q = move(q, {side: legs_[1]}, cl, tmin=0.8)
+        q = move(q, {side: legs_[2] + legs_[3]}, cl)
+        q = move(q, {side: legs_[4]}, cl, tmin=2.0)                        # the turn, slow
+        q = move(q, {side: legs_[5]}, cl, tmin=0.8)
+        bench.advance(20)
+        q = drive(q, {**q, **op}, 25)                                      # let go ~3.5 cm over the table
+        bench.advance(60)
+        E_up = ik.ee_pose(side, q)
+        E_up[2, 3] += 0.08
+        pth = plan("straight", side, q, ik.ee_pose(side, q), E_up)
+        if pth:
+            q = move(q, {side: pth}, op, tmin=0.6)
+        q = move(q, {side: [{**q, **{k: RB.WORK[k] for k in ARM[side]}}], other: [{**q, **{k: RB.WORK[k] for k in ARM[other]}}]}, op)
+        est[n] = true_T(n)                                                 # ponytail: the truth; a head look at the station on the robot
+        got = rest_of(n)
+        out.append(f"   {n}: turned at ({st[0]:.2f}, {st[1]:+.2f}) -> lies {got} (wanted {want})")
+        return got == want
+
+    for n in [f"{sh}_socket" for sh in SHAPES] + [f"{sh}_peg" for sh in SHAPES]:
+        kind = n.rsplit("_", 1)[1]
+        side = "left" if kind == "socket" else "right"
+        goal = "up" if kind == "socket" else "down"
+        for _ in range(3):
+            r_ = rest_of(n)
+            if r_ == goal:
+                break
+            want = goal if r_ == "side" else "side"
+            out.append(f"{n}: lies {r_} -> turn to {want}")
+            if not turn_part(n, side, want):
+                break
+
     # ---- sockets to the slots
     placed, slot_of = {}, {}
     import motion_client
@@ -256,13 +351,15 @@ def run(bench, job):
     for attempt in range(2):                                               # a socket not found on its slot afterwards is taken again (once)
       if not todo:
         break
+      obstacles(todo)
       t_plan = time.time()
       phases = plan("schedule", "socket", q, est, None, todo, [tuple(T[:2, 3]) for n_, T in slot_of.items() if n_ not in todo], not stereo, SHAPES)
       plan_s += time.time() - t_plan
       new = []
       for ph in phases:
           if any(s is None for s, _, _ in ph):
-              out.append(f"{ph[0][1]}: no arm / torso reaches it and a slot")
+              n_ = ph[0][1]
+              out.append(f"{n_}: no arm / torso reaches it and a slot (at {np.round(est[n_][:3, 3], 3)}, axis z {est[n_][2, 2]:+.2f})")
               continue
           notes["note"] = " + ".join(f"{s}: {n}" for s, n, _ in ph) + " -> slot"
           out.append(f"sockets: {'both at once' if len(ph) == 2 else 'one arm'}: " + ", ".join(f"{s} arm {n}" for s, n, _ in ph))
@@ -353,6 +450,7 @@ def run(bench, job):
       todo = [n for n in todo if n not in slot_of]
 
     # ---- pegs onto the socket of their shape
+    obstacles([f"{sh}_peg" for sh in SHAPES] + [f"{sh}_socket" for sh in SHAPES])
     t_plan = time.time()
     peg_phases = plan("schedule", "peg", q, est, placed, None, (), not stereo, SHAPES)
     plan_s += time.time() - t_plan

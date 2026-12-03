@@ -13,6 +13,10 @@ inv = np.linalg.inv
 TORSOS = [(sq, lean) for lean in (0.5, 0.65, 0.35) for sq in (0.6, 0.75, 0.85)]
 LIFT = 0.15
 SLOT = {"left": (0.665, 0.085), "right": (0.665, -0.085)}        # the slot on each arm's side of the bin
+SLOTS4 = [(0.665, 0.04), (0.665, -0.04), (0.665, 0.12), (0.665, -0.12)]   # four sockets side by side (66 mm wide, 14 mm apart; the fingers close along x)
+STATIONS = {"left": [(0.46, 0.20), (0.42, 0.16), (0.48, 0.14), (0.44, 0.26)], "right": [(0.46, -0.20), (0.42, -0.16), (0.48, -0.14), (0.44, -0.26)]}
+import robot as _RB                                                  # noqa: E402
+PARK = {sd: {k: v for k, v in _RB.SCAN.items() if k.startswith(sd + "_arm")} for sd in ("left", "right")}   # an arm out to its side, as for the scan
 TORSO = ["torso_1", "torso_2", "torso_3"]
 
 
@@ -29,6 +33,22 @@ def line(A, B, step=0.015, turn=np.radians(5)):
 
 
 COARSE, FINE = (0.04, np.radians(10)), (0.01, np.radians(5))      # waypoint spacing: travel legs (the spline joins them) / straight descents
+
+
+IGNORE = set()                                                      # parts the current call may touch (the one grasped, the socket filled)
+
+
+def set_obstacles(poses, ignore=()):
+    """Every part where it lies now (collide.set_obstacles) and the parts the next plans may touch."""
+    IGNORE.clear()
+    IGNORE.update(ignore)
+    return collide.set_obstacles(poses)
+
+
+def set_ignore(ignore=()):
+    IGNORE.clear()
+    IGNORE.update(ignore)
+    return True
 
 
 def plan_legs(side, q0, first, poses, box=None, steps=None):
@@ -65,7 +85,7 @@ def plan_legs(side, q0, first, poses, box=None, steps=None):
             if s_ is None or max(abs(s_[k] - qq[k]) for k in s_) > jump:
                 return None
             qq = {**qq, **s_}
-            if collide.hits(qq, {side: box} if box and legs else None, first=True):
+            if collide.hits(qq, {side: box} if box and legs else None, first=True, ignore=IGNORE):
                 return None
             path.append(dict(qq))
         legs.append(path)
@@ -139,7 +159,7 @@ def pair_free(q, plans):
     base = dict(q)
     for s, p in plans.items():
         base.update({k: p[0][0][k] for k in ik.ARM[s] + TORSO})
-    if collide.hits(base, first=True):
+    if collide.hits(base, first=True, ignore=IGNORE):
         return False
     for i in range(len(next(iter(plans.values()))[0][1])):
         legs_i = {s: p[0][1][i] for s, p in plans.items()}
@@ -150,7 +170,7 @@ def pair_free(q, plans):
             qq = dict(base)
             for s, p_ in legs_i.items():
                 qq.update({k: p_[min(len(p_) - 1, int((j + 1) * len(p_) / n) - 1)][k] for k in ik.ARM[s] + TORSO})
-            if collide.hits(qq, held, first=True):
+            if collide.hits(qq, held, first=True, ignore=IGNORE):
                 return False
         base = qq
     return True
@@ -312,7 +332,7 @@ def trajectory(q, segs, held=None, vmax=1.0, dt=1.0 / 60, tmin=0.0, check=True):
         for i in range(n):
             out[i].update(zip(keys, vals[i]))
     for i in range(0, n, 2) if check else ():
-        h = collide.hits({**q, **out[i]}, held, first=True)
+        h = collide.hits({**q, **out[i]}, held, first=True, ignore=IGNORE)
         if h:
             LAST_HIT[:] = [f"sample {i}/{n}: {h[0]}"]
             return None
@@ -321,3 +341,45 @@ def trajectory(q, segs, held=None, vmax=1.0, dt=1.0 / 60, tmin=0.0, check=True):
 
 def last_hit():
     return LAST_HIT[0] if LAST_HIT else ""
+
+
+def turn_plan(side, q, T0, kind, station, want, table=0.780):
+    """Pick the part (top grasp on its horizontal pair), carry it 8 cm over the station with any hand yaw, turn it 90 deg about the closing axis so that its axis
+    ends up `want` ("up": opening up, "down": pin down, "side": horizontal), let go 3.5 cm over the table. The other arm is parked out of the way. Returns
+    ((start q, legs [down, lift, carry, yaw, turn, set]), held, T_after) or None; T_after is the part pose just before it is let go."""
+    from layout import body_corners
+    name = f"round_{kind}"
+    other = "right" if side == "left" else "left"
+    cands = grasp.top_grasp(kind, T0)[0]
+    pres = grasp.top_grasp(kind, T0, standoff=0.08)[0]
+    for Tg, Tp in zip(cands, pres):
+        held = inv(Tg) @ T0
+        ctr0 = held @ np.array([0, 0, grasp.MID[kind], 1.0])           # part centre in the hand frame
+        for psi in np.radians(range(0, 360, 30)):
+            E_st = Tg.copy()
+            E_st[:3, :3] = Rotation.from_euler("z", psi).as_matrix() @ Tg[:3, :3]
+            E_st[:3, 3] = [station[0], station[1], Tg[2, 3] + 0.08]
+            ctr = (E_st @ ctr0)[:3]
+            E_st[:2, 3] += np.array(station) - ctr[:2]                         # part centre right over the station
+            for ang in (np.pi / 2, -np.pi / 2):
+                Rt = Rotation.from_rotvec(E_st[:3, 0] * ang).as_matrix()
+                zn = Rt @ (E_st @ held)[:3, 2]
+                if (want == "up" and zn[2] < 0.9) or (want == "down" and zn[2] > -0.9) or (want == "side" and abs(zn[2]) > 0.3):
+                    continue
+                ctr = (E_st @ ctr0)[:3]
+                E_turn = np.eye(4)
+                E_turn[:3, :3] = Rt @ E_st[:3, :3]
+                E_turn[:3, 3] = Rt @ (E_st[:3, 3] - ctr) + ctr
+                Tn = E_turn @ held
+                lo = (body_corners(name) @ Tn[:3, :3].T + Tn[:3, 3])[:, 2].min()
+                E_set = E_turn.copy()
+                E_set[2, 3] -= lo - (table + 0.035)
+                E_lift = Tg.copy()
+                E_lift[2, 3] = E_st[2, 3]
+                for t in TORSOS:
+                    q0 = {**_with_torso(q, t), **PARK[other]}
+                    r = plan_legs(side, q0, Tp, [Tg, E_lift, {"E": E_st}, E_st, E_turn, E_set], None,
+                                  [FINE, COARSE, COARSE, COARSE, (0.02, np.radians(10)), FINE])
+                    if r:
+                        return r, held, E_set @ held
+    return None
