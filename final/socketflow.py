@@ -40,6 +40,7 @@ def run(bench, job):
     q = kit.q_now()
     TORSOS = [(sq, lean) for lean in (0.2, 0.35, 0.5, 0.65) for sq in (0.85, 0.75, 0.6)]
     TORSO_KEYS = ("torso_1", "torso_2", "torso_3")
+    HOME_KEYS = kit.ARM["left"] + kit.ARM["right"] + list(TORSO_KEYS)   # home means the torso too (arm joints alone on a leaning torso hit the table parts)
     SLOTS = {k: [tuple(v)] for k, v in skills.SLOTS.items()}           # the same slots RViz draws as guides (skills.SLOTS)
     used = []
     H = np.array([0.42, 0.0, 1.05])                                    # the handover spot, in front of the chest
@@ -51,8 +52,8 @@ def run(bench, job):
         return {**{k: sol[k] for k in kit.ARM[side]}, **{k: sol[k] for k in TORSO_KEYS}}
 
     GRIP_PAD = 0.037                                                   # pad centre above the table (the fingertip is 25 mm lower): not too deep
-    RELEASE_UP = 0.012
-    SAG = np.array([-0.013, 0.0, 0.009])                               # calibration knob: measured placing offset (hand lands +13 mm x, -9 mm z), aimed against                                                 # let go this far above the bin floor (no stamping on it)
+    RELEASE_UP = 0.012                                                 # let go this far above the bin floor (no stamping on it)
+    SAG = np.array([-0.010, 0.0, 0.009])                               # calibration knob: the hand lands about +10 mm x, -9 mm z off its target at speed 1.8; aimed against
     PICK_GAP = 0.006                                                   # fingers open 6 mm wider than the block on each side when picking
 
     def ajar(side, width, gap=0.012):
@@ -69,8 +70,8 @@ def run(bench, job):
         return "side" if abs(T[2, :3] @ np.array([0.084, 0.066, 0.039])) / 2 < 0.04 else "standing"
 
     # ---- pick from above on a horizontal pair of side faces
-    def pick(side, name, other_goal=None):
-        nonlocal q
+    def grasp_plan(side, name, qb, torsos=None, quiet=False):
+        """A top grasp for `side` on `name` from joint values qb (the other arm as in qb): (axis, width, Tg, Tp, q_pre, off) or None. Nothing moves."""
         T0 = kit.true_T(name)
         Rm, o = T0[:3, :3], T0[:3, 3]
         up_ = Rm[2, 2] > 0.8
@@ -88,7 +89,7 @@ def run(bench, job):
             c /= np.linalg.norm(c)
             return [grasp._ee(sg * c, np.array([0, 0, -1.0]), pads, standoff) for sg in (1.0, -1.0)]
 
-        kit.obstacles([name])
+        kit.plan("set_ignore", [name])
         kit.plan("set_tight", True)                                    # the descent between neighbours: parts inflated 5 mm, not 15
         choice, rejected = None, []
         OFFS = {"x": (0.0, 0.012, -0.012), "y": (0.0, 0.015, -0.015, 0.025, -0.025)}   # pads along the 66 / 84 mm faces
@@ -96,8 +97,8 @@ def run(bench, job):
         for axis, off in sorted(cands, key=lambda c: abs(c[1])):      # centred grasps first, then off-centre
             width = grasp.WIDTH["socket"][axis]
             for Tg, Tp in zip(top_on(axis, 0.0, off), top_on(axis, 0.12, off)):   # come in 12 cm above: clear of standing neighbours
-                for t in TORSOS:
-                    qt = {**with_torso(q, t), **ajar(side, width, PICK_GAP)}
+                for t in (torsos or TORSOS):
+                    qt = {**with_torso(qb, t), **ajar(side, width, PICK_GAP)}
                     sp = ik.solve(side, Tp, qt)
                     if sp is None:
                         continue
@@ -107,6 +108,12 @@ def run(bench, job):
                     if kit.plan("trajectory", {**qt, **sp}, {side: path}, None, 1.0, 1.0 / 60, 1.0) is None:
                         rejected.append(f"{axis}{off * 1000:+.0f}mm: {kit.plan('last_hit')}")
                         break                                          # fingers would touch a neighbour on the way down
+                    kit.plan("set_tight", False)
+                    clash = kit.plan("hits", {**qt, **sp})
+                    kit.plan("set_tight", True)
+                    if clash:                                          # the descent clears the neighbours by 5 mm, but the way to its top needs the full margin
+                        rejected.append(f"{axis}{off * 1000:+.0f}mm above: {clash}")
+                        break
                     choice = (axis, width, Tg, Tp, {**qt, **sp}, off)
                     break
                 if choice:
@@ -114,10 +121,19 @@ def run(bench, job):
             if choice:
                 break
         kit.plan("set_tight", False)
-        if rejected and choice is None:
+        if not quiet and rejected and choice is None:
             out.append(f"   {name}: grasps rejected (neighbours): " + "; ".join(rejected))
-        if choice is None:
+        if not quiet and choice is None:
             out.append(f"   {name}: no grasp from above that clears the neighbours")
+        return choice
+
+    def pick(side, name, other_goal=None):
+        nonlocal q
+        kit.obstacles([name])
+        o_ = "right" if side == "left" else "left"
+        other_goal = other_goal or {k: RB.WORK[k] for k in kit.ARM[o_]}   # the other arm goes home on the same move (no separate trip)
+        choice = grasp_plan(side, name, {**q, **other_goal})
+        if choice is None:
             return None
         axis, width, Tg, Tp, q_pre, off = choice
         if off:
@@ -131,9 +147,9 @@ def run(bench, job):
             out.append(f"   {name}: no path to over it")
             return None
         kit.comp.clear()
-        kit.settle(q, rounds=3)
+        kit.arrive(q, [side], tol=0.004, rounds=4)                     # only drives if the hand is off (no fixed pause)
         kit.plan("set_tight", True)
-        q, ok = kit.straight(q, side, Tp, Tg, ajar(side, width, PICK_GAP), tmin=1.0)
+        q, ok = kit.straight(q, side, Tp, Tg, ajar(side, width, PICK_GAP), tmin=0.6)
         kit.arrive(q, [side])
         short = np.linalg.norm(ik.ee_pose(side, kit.q_now())[:3, 3] - Tg[:3, 3])
         if short > 0.005:
@@ -143,8 +159,8 @@ def run(bench, job):
             q, _ = kit.straight(q, side, ik.ee_pose(side, q), E_b, ajar(side, width, PICK_GAP), step=0.015)
             kit.plan("set_tight", False)
             return None
-        q = kit.drive(q, {**q, **kit.closed(side, width)}, 25)
-        bench.advance(40)
+        q = kit.drive(q, {**q, **kit.closed(side, width)}, 12)
+        bench.advance(12)
         E_up = ik.ee_pose(side, q)
         E_up[2, 3] += 0.12
         q, ok = kit.straight(q, side, ik.ee_pose(side, q), E_up, kit.closed(side, width), step=0.015)
@@ -159,9 +175,9 @@ def run(bench, job):
     ROUTES_F = pathlib.Path(__file__).with_name("canned") / "place_routes.json"
     ROUTES = json.loads(ROUTES_F.read_text()) if ROUTES_F.exists() else {}     # routes that worked before: replayed, not planned again
 
-    def place(side, name, width, held, other_goal=None, lead=None, tag="direct"):
+    def place(side, name, width, held, other_goal=None, lead=None, tag="direct", also_held=()):
         nonlocal q
-        kit.obstacles([name])
+        kit.obstacles([name, *also_held])                              # what the hands hold is not an obstacle
         free = [sl for sl in SLOTS[side] + SLOTS["right" if side == "left" else "left"] if sl not in used]   # own side first, else the other slot
 
         yaws = (0.0, np.pi)                                            # the socket's long side (84 mm) always along base x: fingers fit whichever pair is held
@@ -171,6 +187,7 @@ def run(bench, job):
         for s_, p_ in lead.items():
             q_s.update({k: p_[-1][k] for k in kit.ARM[s_]})
         moving = kit.ARM[side] + list(TORSO_KEYS)
+        kit.note = f"{side}: {name} to a slot"
         cands = []
         for slot in free:
             per = []
@@ -194,7 +211,8 @@ def run(bench, job):
                         out.append(f"      (slot {slot} yaw {np.degrees(yaw):.0f}: no IK)")
                         continue
                     q_pl = {**q_s, **{k: v for k, v in sol.items() if k in q}}   # other arm as IK solved it (torso may differ)
-                travel = max(abs(q_pl[k] - q_s[k]) for k in moving)
+                roll = f"{side}_arm_6"                                 # the wrist roll only spins the hand in place: allowed further than the arm joints
+                travel = max(abs(q_pl[k] - q_s[k]) * (0.6 if k == roll else 1.0) for k in moving)
                 if travel > 2.0:                                       # a joint would swing more than ~115 deg: the arm going round, not a placing move
                     big = {k: round(float(np.degrees(q_pl[k] - q_s[k]))) for k in moving if abs(q_pl[k] - q_s[k]) > 1.0}
                     out.append(f"      (slot {slot} yaw {np.degrees(yaw):.0f}: IK needs a {np.degrees(travel):.0f} deg swing {big}, skipped)")
@@ -272,6 +290,162 @@ def run(bench, job):
         out.append(f"   {name}: no way into a free {side} slot")
         return None                                                    # still in the hand
 
+    # ---- both arms at once: two face-up sockets, one per hand, picked and set in the two slots together
+    def pick_both(nl, nr):
+        """Plan both grasps on one torso pose (nothing moves unless both work), then reach, close and lift together. {side: (name, width, held)} or None."""
+        nonlocal q
+        kit.obstacles([nl, nr])
+        cl = grasp_plan("left", nl, q, quiet=True)
+        if cl is None:
+            return None
+        t_ = (cl[4]["torso_1"], cl[4]["torso_3"] - cl[4]["torso_1"])
+        cr = grasp_plan("right", nr, cl[4], torsos=[t_], quiet=True)  # the right grasp with the left hand already over its socket, same torso
+        if cr is None:
+            return None
+        q_pre = {**cl[4], **{k: cr[4][k] for k in kit.ARM["right"]}}
+        kit.plan("set_ignore", [])
+        if kit.plan("hits", q_pre):
+            return None
+        both_open = {**ajar("left", cl[1], PICK_GAP), **ajar("right", cr[1], PICK_GAP)}
+        kit.note = f"both hands: pick {nl} and {nr}"
+        q, ok = kit.go(q, {k: q_pre[k] for k in HOME_KEYS}, both_open)
+        if not ok:
+            return None
+        kit.comp.clear()
+        kit.arrive(q, ["left", "right"], tol=0.004, rounds=4)
+        kit.plan("set_tight", True)
+        kit.plan("set_ignore", [nl, nr])
+        pl = kit.plan("straight", "left", q, cl[3], cl[2], 0.01)
+        pr = kit.plan("straight", "right", q, cr[3], cr[2], 0.01)
+        if pl and pr:
+            q = kit.move(q, {"left": pl, "right": pr}, both_open, None, 0.6)
+        kit.arrive(q, ["left", "right"])
+        qm = kit.q_now()
+        if pl is None or pr is None or max(np.linalg.norm(ik.ee_pose(s_, qm)[:3, 3] - c_[2][:3, 3]) for s_, c_ in (("left", cl), ("right", cr))) > 0.005:
+            out.append(f"   both hands: did not get down onto {nl} / {nr} (not closing)")
+            ups = {s_: kit.plan("straight", s_, q, ik.ee_pose(s_, q), c_[3], 0.015) for s_, c_ in (("left", cl), ("right", cr))}
+            q = kit.move(q, {s_: p_ for s_, p_ in ups.items() if p_}, both_open, None, 0.8)
+            kit.plan("set_tight", False)
+            return None
+        shut = {**kit.closed("left", cl[1]), **kit.closed("right", cr[1])}
+        q = kit.drive(q, {**q, **shut}, 12)
+        bench.advance(12)
+        lifts = {}
+        for s_ in ("left", "right"):
+            E_up = ik.ee_pose(s_, q)
+            E_up[2, 3] += 0.18                                         # well up: the planner needs a start clear of the parts left on the table
+            lifts[s_] = kit.plan("straight", s_, q, ik.ee_pose(s_, q), E_up, 0.015)
+        q = kit.move(q, {s_: p_ for s_, p_ in lifts.items() if p_}, shut, None, 0.5)
+        kit.plan("set_tight", False)
+        got, empty = {}, []
+        for s_, n_, c_ in (("left", nl, cl), ("right", nr, cr)):
+            if kit.true_T(n_)[2, 3] < TABLE + 0.04:
+                out.append(f"   {n_}: lifted nothing")
+                empty.append(s_)
+                continue
+            got[s_] = (n_, c_[1], inv(ik.ee_pose(s_, kit.q_now())) @ kit.true_T(n_))
+        if empty and got:                                              # the empty hand opens and goes home, out of the way of the one still holding
+            q = kit.drive(q, {**q, **{k: v for s_ in empty for k, v in kit.opened(s_).items()}}, 10)
+            kit.obstacles([v[0] for v in got.values()])
+            kit.note = f"{empty[0]} hand home (empty)"
+            q, _ = kit.go(q, {k: RB.WORK[k] for s_ in empty for k in kit.ARM[s_]},
+                          {**{k: v for s_ in empty for k, v in kit.opened(s_).items()}, **{k: v for s_, v_ in got.items() for k, v in kit.closed(s_, v_[1]).items()}})
+        return got
+
+    def place_both(got):
+        """Both held sockets into their own slots on one move: the yaw that turns each arm least, one route, down together, let go together.
+        {side: True / False (released) }, or None if no joint move was found (nothing moved, both still held)."""
+        nonlocal q
+        kit.obstacles([v[0] for v in got.values()])
+        kit.plan("set_ignore", [v[0] for v in got.values()])           # the sockets in the hands are not obstacles
+        sides = list(got)
+        T_slots, E_pls = {}, {}
+        for side in sides:
+            n_, w_, held_ = got[side]
+            slot = SLOTS[side][0]
+            for yaw in (0.0, np.pi):
+                T_slot = np.eye(4)
+                T_slot[:3, :3] = R.from_euler("z", yaw).as_matrix()
+                T_slot[:3, 3] = [slot[0], slot[1], skills.BIN_FLOOR + RELEASE_UP]
+                E_pl = T_slot @ inv(held_)
+                E_pl[:3, 3] += SAG
+                T_slots[(side, yaw)], E_pls[(side, yaw)] = T_slot, E_pl
+        best = None
+        combos = [dict(zip(sides, ys)) for ys in ([(0.0,), (np.pi,)] if len(sides) == 1 else [(a_, b_) for a_ in (0.0, np.pi) for b_ in (0.0, np.pi)])]
+        for yw in combos:
+            q_pl = dict(q)
+            for side in sides:                                         # local first: same torso, wrists the way they are
+                sol = ik.solve(side, E_pls[(side, yw[side])], q_pl, iters=400)
+                if sol is None:
+                    break
+                q_pl.update(sol)
+            else:
+                sol = True
+            if sol is None:                                            # one IK for both hands, torso free (the picking lean may not reach the bin)
+                sol = kit.wait(curobo_client.ik, q, {f"ee_{s_}": E_pls[(s_, yw[s_])] for s_ in sides}
+                               | ({} if len(sides) == 2 else {f"ee_{o_}": ik.ee_pose(o_, q) for o_ in ("left", "right") if o_ not in sides}))
+                if sol is None:
+                    continue
+                q_pl = {**q, **{k: v for k, v in sol.items() if k in q}}
+            travel = max(abs(q_pl[k] - q[k]) * (0.6 if k.endswith("arm_6") else 1.0) for k in HOME_KEYS)
+            if travel > 2.0:
+                continue
+            ups = {}
+            for side in sides:
+                E_pp = E_pls[(side, yw[side])].copy()
+                E_pp[2, 3] += 0.10
+                ups[side] = kit.plan("straight", side, q_pl, E_pls[(side, yw[side])], E_pp, 0.01)
+            if any(u_ is None for u_ in ups.values()):
+                continue
+            if best is None or travel < best[0]:
+                best = (travel, yw, q_pl, ups)
+        if best is None:
+            out.append("      (both hands: no slot pose for both)")
+            return None
+        _, yw, q_pl, ups = best
+        aims = {s_: T_slots[(s_, yw[s_])] for s_ in sides}
+        q_top = {**q_pl, **{k: v for s_ in sides for k, v in ups[s_][-1].items() if k in kit.ARM[s_]}}
+        downs = {}
+        for s_ in sides:                                               # each hand down its own straight line, the other hand at its top until the end
+            downs[s_] = [{**q_top, **{k: w[k] for k in kit.ARM[s_]}} for w in ups[s_][::-1][1:]] + [{**q_top, **{k: q_pl[k] for k in kit.ARM[s_]}}]
+        held_shut = {k: v for s_, (n_, w_, h_) in got.items() for k, v in kit.closed(s_, w_).items()}
+        kit.note = "both hands: to the slots"
+        wps = kit.route(q, {k: q_top[k] for k in HOME_KEYS})
+        if wps is None:
+            return None
+        q2 = kit.move(q, {"left": wps, "right": wps}, held_shut)
+        if q2 is q:
+            return None
+        q = kit.move(q2, downs, held_shut, None, 0.4)
+        res = {}
+        for side, (n_, w_, h_) in got.items():                        # a socket not over its slot is not let go
+            Ts_ = kit.true_T(n_)
+            if max(np.linalg.norm(Ts_[:2, 3] - aims[side][:2, 3]), Ts_[2, 3] - aims[side][2, 3]) > 0.02:
+                out.append(f"   {n_}: not over its slot, kept in the {side} hand")
+        let = {s_: v for s_, v in got.items() if max(np.linalg.norm(kit.true_T(v[0])[:2, 3] - aims[s_][:2, 3]), kit.true_T(v[0])[2, 3] - aims[s_][2, 3]) <= 0.02}
+        loose = {k: v for s_, (n_, w_, h_) in let.items() for k, v in ajar(s_, w_, 0.006).items()}
+        q = kit.drive(q, {**q, **loose}, 10)
+        bench.advance(8)
+        rise = {}
+        for s_ in let:
+            E_u = ik.ee_pose(s_, q)
+            E_u[2, 3] += 0.10
+            rise[s_] = kit.plan("straight", s_, q, ik.ee_pose(s_, q), E_u, 0.015)
+        q = kit.move(q, {s_: p_ for s_, p_ in rise.items() if p_}, {**held_shut, **loose}, None, 0.5)
+        q = kit.drive(q, {**q, **{k: v for s_ in let for k, v in kit.opened(s_).items()}}, 15)
+        bench.advance(15)
+        for s_, (n_, w_, h_) in let.items():
+            Tt = kit.true_T(n_)
+            d = np.hypot(*(Tt[:2, 3] - aims[s_][:2, 3])) * 1000
+            ok = d < 25 and Tt[2, 2] > 0.95 and abs(Tt[2, 3] - skills.BIN_FLOOR) < 0.01
+            used.append(SLOTS[s_][0])
+            out.append(f"   {n_}: {'IN BIN' if ok else 'MISSED'} ({d:.1f} mm off slot {SLOTS[s_][0]}, axis z {Tt[2, 2]:+.2f}) [both hands]")
+            res[s_] = ok
+        for s_ in got:
+            if s_ not in let:
+                res[s_] = None                                         # kept in the hand (not over its slot)
+        return res
+
     # ---- frontal handover: A (left) holds it, B (right) takes it level and turns the opening up
     def handover(name, width_a, held_a, turn=-90):
         nonlocal q
@@ -332,7 +506,32 @@ def run(bench, job):
     out.append("sockets: " + ", ".join(f"{n.rsplit('_', 1)[0]} {r}" for n, r in rest.items()))
     in_bin = []
     halted = False                                                     # a socket is stuck in a hand: nothing more this phase
-    for n in [n for n in socks if rest[n] == "up"]:                    # 1. face-up: straight in, left arm
+    halted = False
+    ups_ = [n for n in socks if rest[n] == "up"]
+    if len(ups_) >= 2:                                                 # 0. two face-up: one per hand, both at once (if both grasps and the two arms clear)
+        for nl in sorted(ups_, key=lambda n_: -kit.true_T(n_)[1, 3]):    # the left hand from the left side of the table
+            got = None
+            for nr in sorted([n_ for n_ in ups_ if n_ != nl], key=lambda n_: kit.true_T(n_)[1, 3]):
+                got = pick_both(nl, nr)
+                if got is not None:
+                    break
+            if got is not None:
+                break
+        if got:
+            res2 = place_both(got)
+            if res2 is None:                                           # no joint move: one hand at a time, still holding
+                res2 = {}
+                for s_, (n_, w_, h_) in got.items():
+                    res2[s_] = place(s_, n_, w_, h_, also_held=[v[0] for o_, v in got.items() if o_ != s_ and res2.get(o_) is None])
+            in_bin += [got[s_][0] for s_, ok_ in res2.items() if ok_]
+            stuck = {s_: got[s_] for s_ in got if res2.get(s_) is None}   # still in a hand: never opened on the way home
+            if stuck:
+                kit.note = "both home"
+                q, _ = kit.go(q, {k: RB.WORK[k] for k in HOME_KEYS},
+                              {**kit.opened("left"), **kit.opened("right"), **{k: v for s_, v_ in stuck.items() for k, v in kit.closed(s_, v_[1]).items()}})
+                out.append(f"   {[v[0] for v in stuck.values()]}: still in hand, socket phase stopped")
+                halted = True
+    for n in [n for n in socks if rest[n] == "up" and n not in in_bin and not halted]:   # 1. face-up: straight in, one hand
         if len(in_bin) >= 2:
             break
         arm = "left" if SLOTS["left"][0] not in used else "right"     # the arm on the free slot's side, never across the body
@@ -344,11 +543,10 @@ def run(bench, job):
         if res:
             in_bin.append(n)
         elif res is None:                                              # still held: never drop it on the way home
-            q, _ = kit.go(q, {k: RB.WORK[k] for k in kit.ARM["left"] + kit.ARM["right"]}, {**kit.opened("left" if arm == "right" else "right"), **kit.closed(arm, width_h)})
+            q, _ = kit.go(q, {k: RB.WORK[k] for k in HOME_KEYS}, {**kit.opened("left" if arm == "right" else "right"), **kit.closed(arm, width_h)})
             out.append(f"   {n}: still in the {arm} hand (no slot reachable), socket phase stopped")
             halted = True
             break
-        q, _ = kit.go(q, {k: RB.WORK[k] for k in kit.ARM["left"] + kit.ARM["right"]}, {**kit.opened("left"), **kit.opened("right")})
     for n in [n for n in socks if rest[n] == "down"]:                  # 2. not enough: face-down by the frontal handover
         if len(in_bin) >= 2 or halted:
             break
@@ -361,12 +559,14 @@ def run(bench, job):
         if res:
             in_bin.append(n)
         elif res is None:                                              # still held: never drop it on the way home; stop the socket phase here
-            q, _ = kit.go(q, {k: RB.WORK[k] for k in kit.ARM["left"] + kit.ARM["right"]},
+            q, _ = kit.go(q, {k: RB.WORK[k] for k in HOME_KEYS},
                           {**kit.opened("right" if holder == "left" else "left"), **kit.closed(holder, wh)})
             out.append(f"   {n}: still in the {holder} hand, socket phase stopped")
             halted = True
             break
-        q, _ = kit.go(q, {k: RB.WORK[k] for k in kit.ARM["left"] + kit.ARM["right"]}, {**kit.opened("left"), **kit.opened("right")})
+    if not halted:                                                     # one trip home at the end (none between sockets: each pick takes the other arm home)
+        kit.note = "both home"
+        q, _ = kit.go(q, {k: RB.WORK[k] for k in HOME_KEYS}, {**kit.opened("left"), **kit.opened("right")})
     out.append(f"SOCKETS IN BIN {len(in_bin)}/2: {in_bin}; robot time {(bench.ticks - t0) / 120:.1f} s, wall {time.time() - wall0:.0f} s; "
                f"blocked {len(kit.blocked)}, cuRobo {len(kit.cu_ms)} paths")
     kit.note = f"sockets in the bin: {len(in_bin)}"

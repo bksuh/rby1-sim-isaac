@@ -12,6 +12,7 @@ ABORT = pathlib.Path(__file__).with_name(".abort")   # touch this file to stop t
 
 
 class Kit:
+    VMAX = 1.8                                                         # joint speed limit of every played spline [rad/s] (was 1.0)
     def __init__(self, bench, out):
         import ik
         import robot as RB
@@ -130,7 +131,7 @@ class Kit:
         segs = {s: w for s, w in segs.items() if w}
         if not segs:
             return q
-        tr = self.plan("trajectory", q, segs, held, 1.0, 1.0 / 60, tmin)
+        tr = self.plan("trajectory", q, segs, held, self.VMAX, 1.0 / 60, tmin)
         if tr is not None:
             return self.play(q, tr, extra)
         hit = self.plan("last_hit")
@@ -138,7 +139,7 @@ class Kit:
             self.out.append(f"   BLOCKED: {hit}")
             self.blocked.append(hit)
             return q
-        return self.play(q, self.plan("trajectory", q, segs, held, 1.0, 1.0 / 60, tmin, False), extra)
+        return self.play(q, self.plan("trajectory", q, segs, held, self.VMAX, 1.0 / 60, tmin, False), extra)
 
     def straight(self, q, side, A, B, extra, held=None, step=0.01, tmin=0.6):
         pth = self.plan("straight", side, q, A, B, step)
@@ -153,7 +154,8 @@ class Kit:
         r = self.wait(curobo_client.plan_js, q, goal) or self.wait(curobo_client.plan_js, q, goal)
         if r is None:
             v = self.wait(curobo_client.valid, [q, {**q, **goal}])
-            self.out.append(f"   (cuRobo found no path: start {'free' if v and v[0] else 'IN COLLISION'}, goal {'free' if v and v[1] else 'IN COLLISION'})")
+            hit = ("" if v and v[1] else f", our checker at the goal: {self.plan('hits', {**q, **goal})}") + ("" if v and v[0] else f", at the start: {self.plan('hits', q)}")
+            self.out.append(f"   (cuRobo found no path [{self.note}]: start {'free' if v and v[0] else 'IN COLLISION'}, goal {'free' if v and v[1] else 'IN COLLISION'}{hit})")
             return None
         names_, dt_, P, ms = r
         self.cu_ms.append(ms)
