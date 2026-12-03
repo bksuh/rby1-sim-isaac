@@ -49,6 +49,9 @@ FAR[:3, 3] = (5.0, 5.0, -5.0)
 MARGIN = 0.015                                                          # parts as obstacles are this much bigger on every side (the arms keep clear)
 OBST = {f"{sh}_{k}": _box(f"obst_{sh}_{k}", tuple(v + 2 * MARGIN for v in sz), FAR) for sh in PARTS_ALL
         for k, sz in (("socket", (0.084, 0.066, 0.039)), ("peg", (0.072, 0.054, 0.051)))}    # every part on the table / in the bin, as a box (set_obstacles)
+TIGHT_MARGIN = 0.005                                                    # the same parts barely inflated: only for the last few cm of a grasp (set_tight)
+OBST_T = {n: _box(f"obst_{n}", tuple(v + 2 * TIGHT_MARGIN for v in sz), FAR) for n, sz in
+          ((f"{sh}_{k}", sz) for sh in PARTS_ALL for k, sz in (("socket", (0.084, 0.066, 0.039)), ("peg", (0.072, 0.054, 0.051))))}
 CENTRE = {"socket": 0.0195, "peg": 0.0255}                              # box centre above the part origin along its z
 
 
@@ -64,13 +67,21 @@ HELD_IDS = {s: list(HELD[s].values()) for s in HELD}
 PAIRS = ([(a, b) for a in ARM["left"] + HELD_IDS["left"] for b in ARM["right"] + HELD_IDS["right"]]
          + [(a, b) for s in ("left", "right") for a in ARM[s][:3] for b in TRUNK]
          + [(a, b) for s in ("left", "right") for a in UPPER[s] for b in ENV]
-         + [(a, b) for s in ("left", "right") for a in ARM[s] + HELD_IDS[s] for b in OBST.values()])
+         + [(a, b) for s in ("left", "right") for a in ARM[s] + HELD_IDS[s] for b in list(OBST.values()) + list(OBST_T.values())])
 for a, b in PAIRS:
     GEOM.addCollisionPair(pin.CollisionPair(a, b))
 DATA, GDATA = MODEL.createData(), pin.GeometryData(GEOM)
 _HELD_PAIRS = {(s, k): [i for i, cp in enumerate(GEOM.collisionPairs) if HELD[s][k] in (cp.first, cp.second)] for s in HELD for k in HELD[s]}
 _OBST_PAIRS = {n: [i for i, cp in enumerate(GEOM.collisionPairs) if g in (cp.first, cp.second)] for n, g in OBST.items()}
+_OBST_T_PAIRS = {n: [i for i, cp in enumerate(GEOM.collisionPairs) if g in (cp.first, cp.second)] for n, g in OBST_T.items()}
 _PLACED = set()
+_TIGHT = [False]
+
+
+def set_tight(on):
+    """Parts as obstacles inflated by TIGHT_MARGIN instead of MARGIN (a grasp's final descent between close neighbours)."""
+    _TIGHT[0] = bool(on)
+    return _TIGHT[0]
 
 
 def set_obstacles(poses):
@@ -79,10 +90,13 @@ def set_obstacles(poses):
     for n, g in OBST.items():
         if n in poses:
             kind = n.rsplit("_", 1)[1]
-            GEOM.geometryObjects[g].placement = pin.SE3(np.asarray(poses[n], float) @ np.array([[1, 0, 0, 0], [0, 1, 0, 0], [0, 0, 1, CENTRE[kind]], [0, 0, 0, 1.0]]))
+            pl = pin.SE3(np.asarray(poses[n], float) @ np.array([[1, 0, 0, 0], [0, 1, 0, 0], [0, 0, 1, CENTRE[kind]], [0, 0, 0, 1.0]]))
+            GEOM.geometryObjects[g].placement = pl
+            GEOM.geometryObjects[OBST_T[n]].placement = pl
             _PLACED.add(n)
         else:
             GEOM.geometryObjects[g].placement = pin.SE3(FAR)
+            GEOM.geometryObjects[OBST_T[n]].placement = pin.SE3(FAR)
     return len(_PLACED)
 
 
@@ -103,10 +117,12 @@ def hits(q, held=None, first=False, ignore=()):
         for k in HELD[s]:
             for i in _HELD_PAIRS[(s, k)]:
                 GDATA.activateCollisionPair(i) if k == hk else GDATA.deactivateCollisionPair(i)
-    for n, idx in _OBST_PAIRS.items():
+    for n in _OBST_PAIRS:
         on = n in _PLACED and n not in ignore
-        for i in idx:
-            GDATA.activateCollisionPair(i) if on else GDATA.deactivateCollisionPair(i)
+        for i in _OBST_PAIRS[n]:
+            GDATA.activateCollisionPair(i) if on and not _TIGHT[0] else GDATA.deactivateCollisionPair(i)
+        for i in _OBST_T_PAIRS[n]:
+            GDATA.activateCollisionPair(i) if on and _TIGHT[0] else GDATA.deactivateCollisionPair(i)
     for r in GDATA.collisionResults:                                    # results are not reset for pairs the solver skips: clear them all first
         r.clear()
     pin.computeCollisions(MODEL, DATA, GEOM, GDATA, qv, first)

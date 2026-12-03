@@ -45,6 +45,10 @@ def set_obstacles(poses, ignore=()):
     return collide.set_obstacles(poses)
 
 
+def set_tight(on):
+    return collide.set_tight(on)
+
+
 def set_ignore(ignore=()):
     IGNORE.clear()
     IGNORE.update(ignore)

@@ -147,17 +147,23 @@ class Kit:
             return q, False
         return self.move(q, {side: pth}, extra, held, tmin), True
 
-    def go(self, q, goal, extra, held=None):
-        """Free-space move to joint values `goal` by a cuRobo path among the table, bin and parts, timed by our spline and checked again."""
+    def route(self, q, goal):
+        """A cuRobo joint path from q to joint values `goal` (both arms' waypoints, not played), or None. The planner is randomised: two tries."""
         import curobo_client
-        r = self.wait(curobo_client.plan_js, q, goal)
+        r = self.wait(curobo_client.plan_js, q, goal) or self.wait(curobo_client.plan_js, q, goal)
         if r is None:
             v = self.wait(curobo_client.valid, [q, {**q, **goal}])
             self.out.append(f"   (cuRobo found no path: start {'free' if v and v[0] else 'IN COLLISION'}, goal {'free' if v and v[1] else 'IN COLLISION'})")
-            return q, False
+            return None
         names_, dt_, P, ms = r
-        wps = [{**q, **dict(zip(names_, row))} for row in P[::max(1, len(P) // 25)]] + [{**q, **dict(zip(names_, P[-1]))}]
         self.cu_ms.append(ms)
+        return [{**q, **dict(zip(names_, row))} for row in P[::max(1, len(P) // 25)]] + [{**q, **dict(zip(names_, P[-1]))}]
+
+    def go(self, q, goal, extra, held=None):
+        """Free-space move to joint values `goal` by a cuRobo path among the table, bin and parts, timed by our spline and checked again."""
+        wps = self.route(q, goal)
+        if wps is None:
+            return q, False
         q2 = self.move(q, {"left": wps, "right": wps}, extra, held)
         return q2, q2 is not q
 
