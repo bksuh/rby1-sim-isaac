@@ -33,14 +33,25 @@ def run(bench, job):
     stereo = job.get("est", "truth") == "stereo"
     rng = np.random.default_rng(seed)
     dev_run.reset(bench, seed, test=True)
-    SHAPES = ("round", "keyed")
+    out = []
+    SHAPES = tuple(job.get("shapes", "round,keyed").split(","))
+    full = job.get("layout") == "full"
     SLOT = {"left": (0.665, 0.085), "right": (0.665, -0.085)}       # the slot on each arm's side of the bin
     keep = {f"{sh}_{k}" for sh in SHAPES for k in ("socket", "peg")}
-    for k, n in enumerate(p for p in PARTS if p not in keep):
+    if full:                                                               # all ten parts as the seed lays them; the two easiest sets by priority whose socket
+        def rest_ok(sh):                                                   # lies opening up and peg pin down (the only rests handled so far)
+            Ts, Tp = (np.array(rviz_live.truth([f"{sh}_{k}"])[f"{sh}_{k}"]) for k in ("socket", "peg"))
+            return Ts[2, 2] > 0.9 and Tp[2, 2] < -0.9
+        bench.advance(60)
+        pri = [sh for sh in ("square", "round", "keyed", "d_flat") if rest_ok(sh)]
+        out.append(f"full layout: easy sets by priority {pri} (of square, round, keyed, d_flat)")
+        SHAPES = tuple(pri[:2])
+        keep = {f"{sh}_{k}" for sh in SHAPES for k in ("socket", "peg")}
+    for k, n in enumerate(p for p in PARTS if p not in keep and not full):
         v = RigidPrim("/World/Parts/" + n)
         v.initialize()
         v.set_world_poses(np.array([[2.0 + 0.2 * k, 2.0, 0.1]], np.float32))
-    for kind, sgn in (("socket", 1), ("peg", -1)):                    # random spots in the zone, 12 cm apart
+    for kind, sgn in (() if full else (("socket", 1), ("peg", -1))):     # random spots in the zone, 12 cm apart
         while True:
             spots = [(rng.uniform(0.32, 0.54), sgn * rng.uniform(0.08, 0.32)) for _ in SHAPES]
             if np.hypot(spots[0][0] - spots[1][0], spots[0][1] - spots[1][1]) > 0.12:
@@ -59,7 +70,7 @@ def run(bench, job):
     bench.advance(120)
     t_start, wall0 = bench.ticks, time.time()
     FING = {s: RB.FINGERS[s] for s in ("left", "right")}
-    out, notes = [], {"note": ""}
+    notes = {"note": ""}
 
     def opened(side):
         a, b = FING[side]
@@ -145,17 +156,30 @@ def run(bench, job):
 
     ARM = {s: [n for n in names if n.startswith(s + "_arm")] for s in ("left", "right")}
 
-    def together(q, legs, extra, ticks=6):
-        """Both arms along their paths at once (resampled to the longer one); legs {side: [q]}; the torso is the same in both plans."""
-        n_ = max(len(p_) for p_ in legs.values())
-        for i in range(n_):
-            tgt = dict(q)
-            for side, p_ in legs.items():
-                qq = p_[min(len(p_) - 1, int((i + 1) * len(p_) / n_) - 1 if n_ else 0)]
-                tgt.update({k: qq[k] for k in ARM[side]})
-                tgt.update({k: qq[k] for k in ("torso_1", "torso_2", "torso_3")})
-            q = drive(q, {**tgt, **extra}, ticks if 0 < i < n_ - 1 else 2 * ticks, ease=False)     # constant speed along the path, gentler first / last step
-        return q
+    def play(q, samples, extra):
+        """Stream a sampled trajectory (60 Hz) to the drives, the sag compensation held fixed while moving."""
+        tgt = dict(q)
+        for i, smp in enumerate(samples):
+            tgt = {**q, **smp, **extra}
+            bench.arm.set_joint_position_targets(np.array([tgt.get(n, bench.home[k]) + comp.get(n, 0.0) for k, n in enumerate(names)], np.float32)[None])
+            bench.advance(2)
+            if i % 4 == 3 or i == len(samples) - 1:
+                bench.world.render()
+            if i % 8 == 7:
+                rviz_live.snapshot(bench, note=notes["note"])
+        return tgt
+
+    def move(q, segs, extra, held=None, tmin=0.0):
+        """Both arms along their waypoints on one spline clock, collision checked in the planner; if the merged motion collides, one arm after the other."""
+        segs = {s_: w for s_, w in segs.items() if w}
+        if not segs:
+            return q
+        tr = plan("trajectory", q, segs, held, 1.0, 1.0 / 60, tmin)
+        if tr is not None:
+            return play(q, tr, extra)
+        out.append(f"   (spline between checked waypoints touches: {plan('last_hit')}; played as the waypoints were checked)")
+        return play(q, plan("trajectory", q, segs, held, 1.0, 1.0 / 60, tmin, False), extra)   # ponytail: the hulls are generous; denser waypoints if this shows up a lot
+
 
     # ---- one head scan at the start: drive to the scan posture, look, drive back
     est = {}
@@ -178,6 +202,30 @@ def run(bench, job):
         inst = sam_client.parts(small)
         sam_client.close()
         found = scan.scan(small, Ks, T_cam, instances=inst)
+        t_lab = time.time()
+        est_show, labels = {}, {}
+        for i, d in enumerate(found):                                      # every part seen: CAD fit over the shapes -> what it is, or "unknown"
+            kind = d["kind"]
+            sil = scan._full_silhouette(kind, d["T"], Ks, T_cam, small.shape[:2])
+            same = [x for x in inst if x["kind"] == kind]
+            if not same:
+                continue
+            mk = max(same, key=lambda x: (x["mask"] & sil).sum())["mask"]
+            mk = cv2.erode(cv2.resize(mk.astype(np.uint8), (1280, 960), interpolation=cv2.INTER_NEAREST), np.ones((5, 5), np.uint8)) > 0
+            sh, T, lab, sure, best = stereo6d.fit_any(depth, K, T_cam, mk, kind, d["T"])
+            order = sorted(best, key=best.get)
+            shape_sure = len(order) < 2 or best[order[1]] - best[sh] > stereo6d.SURE_GAP
+            yaw = np.degrees(np.arctan2(T[1, 0], T[0, 0]))
+            where = f"({T[0, 3] * 1000:.0f}, {T[1, 3] * 1000:.0f}, {T[2, 3] * 1000:.0f}) mm, yaw {yaw:.0f}"
+            if shape_sure:
+                key = f"{sh}_{kind}:{i}"
+                labels[key] = f"{sh} {kind}{'' if sure else ' (turn ?)'}  {where}"
+            else:
+                key = f"unknown_{kind}:{i}"
+                labels[key] = f"unknown {kind} ({sh}?)  {where}"
+            est_show[key] = T
+        rviz_live.snapshot(bench, est=est_show, labels=labels, note=f"scan: {len(found)} parts")
+        out.append(f"scan labels ({time.time() - t_lab:.1f} s): " + "; ".join(v.split("  ")[0] for v in labels.values()))
         for n in keep:                                                     # which scanned part is which: by shape fit (the truth only to name it in this bench)
             sh, kind = n.split("_")
             Tt = true_T(n)
@@ -209,7 +257,7 @@ def run(bench, job):
       if not todo:
         break
       t_plan = time.time()
-      phases = plan("schedule", "socket", q, est, None, todo, [tuple(T[:2, 3]) for n_, T in slot_of.items() if n_ not in todo])
+      phases = plan("schedule", "socket", q, est, None, todo, [tuple(T[:2, 3]) for n_, T in slot_of.items() if n_ not in todo], not stereo, SHAPES)
       plan_s += time.time() - t_plan
       new = []
       for ph in phases:
@@ -222,13 +270,10 @@ def run(bench, job):
           legs = {s: p[0][1] for s, n, p in ph}
           op = {k: v for s in starts for k, v in opened(s).items()}
           cl = {k: v for s in starts for k, v in closed(s, 0.084).items()}
-          tgt = dict(q)
-          for s, st in starts.items():
-              tgt.update({k: st[k] for k in ARM[s] + ["torso_1", "torso_2", "torso_3"]})
-          q = drive(q, {**tgt, **op}, 150)
+          q = move(q, {s: [starts[s]] for s in starts}, op)
           comp.clear()                                                       # the sag learned elsewhere does not hold here: learn it again over the part
           settle(q, rounds=3)
-          q = together(q, {s: legs[s][0] for s in legs}, op, 8)
+          q = move(q, {s: legs[s][0] for s in legs}, op, tmin=1.0)
           g = arrive(q, list(legs))
           if g > 0.003:
               out.append(f"   hands still {g * 1000:.1f} mm off the grasp when closing")
@@ -238,13 +283,13 @@ def run(bench, job):
               Tn = true_T(n)
               Ee = ik.ee_pose(s, q_now())
               out.append(f"   {n}: before lift, hand {np.round(Ee[:3, 3], 3)} vs planned grasp {np.round((ik.ee_pose(s, legs[s][0][-1]))[:3, 3], 3)}; part at {np.round(Tn[:3, 3], 3)}")
-          q = together(q, {s: legs[s][1] for s in legs}, cl, 6)
+          boxes = {s: p[3] for s, n, p in ph}
+          q = move(q, {s: legs[s][1] for s in legs}, cl, boxes, tmin=0.8)
           for s, n, p in ph:
               out.append(f"   {n}: after lift, part z {true_T(n)[2, 3]:.3f} ({'held' if true_T(n)[2, 3] > 0.82 else 'NOT held'})")
-          for i in range(2, 4):                                              # carry, turn over the slot
-              q = together(q, {s: legs[s][i] for s in legs}, cl, 6)
+          q = move(q, {s: legs[s][2] + legs[s][3] for s in legs}, cl, boxes)    # carry, turn over the slot: one spline
           settle(q, rounds=4)                                                # sag learned up here, once
-          q = together(q, {s: legs[s][4] for s in legs}, cl, 3)              # straight down, one go
+          q = move(q, {s: legs[s][4] for s in legs}, cl, boxes, tmin=0.8)       # straight down, one go
           bench.advance(15)
           q = drive(q, {**q, **op}, 20)
           bench.advance(20)
@@ -256,7 +301,7 @@ def run(bench, job):
               if pth:
                   ups[s] = pth
               slot_of[n] = p[2]
-          q = together(q, ups, op, 6)
+          q = move(q, ups, op, tmin=0.6)
           q = drive(q, {**q, **{k: RB.WORK[k] for s in ups for k in ARM[s]}}, 90)
       bench.advance(60)
       if stereo and slot_of:
@@ -309,7 +354,7 @@ def run(bench, job):
 
     # ---- pegs onto the socket of their shape
     t_plan = time.time()
-    peg_phases = plan("schedule", "peg", q, est, placed)
+    peg_phases = plan("schedule", "peg", q, est, placed, None, (), not stereo, SHAPES)
     plan_s += time.time() - t_plan
     for ph in peg_phases:
         if any(s is None for s, _, _ in ph):
@@ -321,39 +366,31 @@ def run(bench, job):
         legs = {s: p[0][1] for s, n, p in ph}
         op = {k: v for s in starts for k, v in opened(s).items()}
         cl = {k: v for s in starts for k, v in closed(s, 0.054).items()}
-        tgt = dict(q)
-        for s, st in starts.items():
-            tgt.update({k: st[k] for k in ARM[s] + ["torso_1", "torso_2", "torso_3"]})
-        q = drive(q, {**tgt, **op}, 150)
+        q = move(q, {s: [starts[s]] for s in starts}, op)
         comp.clear()                                                       # the sag learned elsewhere does not hold here: learn it again over the part
         settle(q, rounds=3)
-        q = together(q, {s: legs[s][0] for s in legs}, op, 8)
+        q = move(q, {s: legs[s][0] for s in legs}, op, tmin=1.0)
         g = arrive(q, list(legs))
         if g > 0.003:
             out.append(f"   hands still {g * 1000:.1f} mm off the grasp when closing")
         q = drive(q, {**q, **cl}, 25)
         bench.advance(40)
-        q = together(q, {s: legs[s][1] for s in legs}, cl, 6)                # lifted
+        q = move(q, {s: legs[s][1] for s in legs}, cl, {s: p[3] for s, n, p in ph}, tmin=0.8)     # lifted
         settle(q)
         tails = {}
         for s, n, p in ph:                                                 # the peg as it actually sits in the hand: the rest of the way planned again with it
             sh = n.split("_")[0]
             held = inv(ik.ee_pose(s, q_now())) @ true_T(n) if not stereo else p[1]           # ponytail: stereo keeps the planned grasp (a look at the held peg next)
             box = (held @ np.array([[1, 0, 0, 0], [0, 1, 0, 0], [0, 0, 1, 0.0255], [0, 0, 0, 1.0]]), (0.072, 0.054, 0.051))
-            turns = (0.0, np.pi) if sh == "keyed" else tuple(np.radians(range(0, 360, 30)))
+            turns = plan("turns_of", sh, not stereo)                       # keyed: known key side -> one turn; a guess -> both
             tails[s] = (n, plan("peg_tail", s, q, held, placed[f"{sh}_socket"], turns, box))
         for s, (n, t) in list(tails.items()):
             if t is None:
                 out.append(f"   {n}: no way from the lift to its socket with the grasp as it is; put back later")
                 del tails[s]
         plans = {s: t for s, (n, t) in tails.items()}
-        if len(plans) == 2 and plan("pair_free", q, plans):
-            for i in range(3):
-                q = together(q, {s: plans[s][0][1][i] for s in plans}, cl, 8)
-        else:
-            for s, pl in plans.items():                                     # one arm after the other
-                for i in range(3):
-                    q = together(q, {s: pl[0][1][i]}, cl, 8)
+        boxes = {s: pl[3] for s, pl in plans.items()}
+        q = move(q, {s: pl[0][1][0] + pl[0][1][1] + pl[0][1][2] for s, pl in plans.items()}, cl, boxes)   # carry, turn, over the socket
         settle(q)
         downs = {s: (tails[s][0], tails[s][0].split("_")[0], pl[1], pl[2], placed[f"{tails[s][0].split('_')[0]}_socket"]) for s, pl in plans.items()}
         paths = {}
@@ -362,7 +399,7 @@ def run(bench, job):
             if pth:
                 paths[s] = pth
         if paths:
-            q = together(q, paths, cl, 5)
+            q = move(q, paths, cl, boxes, tmin=1.5)                         # pin-first descent, slow
         bench.advance(30)
         for s, (n, sh, held, turn, Ts) in list(downs.items()):
             short = ik.ee_pose(s, q_now())[2, 3] - (over(Ts, 0.017, turn) @ inv(held))[2, 3]
@@ -375,7 +412,7 @@ def run(bench, job):
                     if pth is None:
                         out.append(f"   {n}: the turned retry is out of reach")
                         break
-                    q = together(q, {s: pth}, cl, 5)
+                    q = move(q, {s: pth}, cl, boxes, tmin=1.0)
                 else:
                     out.append(f"   {n}: turned 180 deg and tried again")
         q = drive(q, {**q, **{k: v + (0.006 if v > 0 else -0.006) for k, v in cl.items()}}, 40)
@@ -389,7 +426,7 @@ def run(bench, job):
             if pth:
                 ups[s] = pth
         if ups:
-            q = together(q, ups, op, 6)
+            q = move(q, ups, op, tmin=0.6)
         q = drive(q, {**q, **{k: RB.WORK[k] for s in ups for k in ARM[s]}}, 90)
     bench.advance(120)
     seat = skills.SOCKET_DEPTH + skills.PLATE

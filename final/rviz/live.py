@@ -68,17 +68,30 @@ class Live(Node):
             t.text = f"{name} slot"
             arr.markers.append(t)
             i += 1
+        labels = self.data.get("labels", {})
         for group, color, alpha in (("parts", None, 1.0), ("est", GREEN, 0.5), ("targets", GREEN, 0.25)):
             for name, T in self.data.get(group, {}).items():
                 part = name if os.path.isdir(f"{BLOCKS}/{name}") else name.split(":")[0]
                 kind = part.rsplit("_", 1)[-1]
                 col = color or ((0.95, 0.8, 0.3) if kind == "socket" else (0.2, 0.5, 0.95))
-                m = self.marker(group, i, Marker.MESH_RESOURCE, col, alpha)
-                m.mesh_resource = f"file://{BLOCKS}/{part}/body.stl"
-                m.scale.x = m.scale.y = m.scale.z = 1.0
-                pose_of(m, T)
+                if os.path.isdir(f"{BLOCKS}/{part}"):
+                    m = self.marker(group, i, Marker.MESH_RESOURCE, col, alpha)
+                    m.mesh_resource = f"file://{BLOCKS}/{part}/body.stl"
+                    m.scale.x = m.scale.y = m.scale.z = 1.0
+                    pose_of(m, T)
+                else:                                                   # shape unknown: the body box only
+                    m = self.marker(group, i, Marker.CUBE, (1.0, 0.4, 0.1), 0.5)
+                    m.scale.x, m.scale.y, m.scale.z = (0.084, 0.066, 0.039) if kind == "socket" else (0.072, 0.054, 0.021)
+                    pose_of(m, T)
                 arr.markers.append(m)
                 i += 1
+                if group == "est" and name in labels:                       # what the scan made of it, over it
+                    t = self.marker("est_label", i, Marker.TEXT_VIEW_FACING, (1.0, 1.0, 1.0) if not labels[name].startswith("unknown") else (1.0, 0.5, 0.2))
+                    t.pose.position.x, t.pose.position.y, t.pose.position.z = T[0][3], T[1][3], T[2][3] + 0.09
+                    t.scale.z = 0.016
+                    t.text = labels[name]
+                    arr.markers.append(t)
+                    i += 1
         if self.data.get("note"):
             t = self.marker("note", i, Marker.TEXT_VIEW_FACING, (1.0, 1.0, 1.0))
             t.pose.position.x, t.pose.position.y, t.pose.position.z = 0.3, 0.0, 1.7

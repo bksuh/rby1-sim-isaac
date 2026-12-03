@@ -37,7 +37,7 @@ def truth(names=None):
     return out
 
 
-def snapshot(bench, est=None, note=None, targets=None):
+def snapshot(bench, est=None, note=None, targets=None, labels=None):
     """Joints and true part poses now; est {name: 4x4} (drawn green), targets {label: 4x4} (part outlines where a part should go), note (text over the robot)."""
     import skills
     kw = {"q": dict(zip(bench.names, [float(v) for v in bench.arm.get_joint_positions()[0]])), "parts": truth(),
@@ -46,6 +46,8 @@ def snapshot(bench, est=None, note=None, targets=None):
         kw["est"] = {k: np.asarray(v).tolist() for k, v in est.items()}
     if note is not None:
         kw["note"] = note
+    if labels is not None:
+        kw["labels"] = labels
     if targets is not None:
         kw["targets"] = {k: np.asarray(v).tolist() for k, v in targets.items()}
     write(**kw)

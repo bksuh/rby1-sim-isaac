@@ -28,7 +28,10 @@ def line(A, B, step=0.015, turn=np.radians(5)):
     return out
 
 
-def plan_legs(side, q0, first, poses, box=None):
+COARSE, FINE = (0.04, np.radians(10)), (0.01, np.radians(5))      # waypoint spacing: travel legs (the spline joins them) / straight descents
+
+
+def plan_legs(side, q0, first, poses, box=None, steps=None):
     """IK along straight legs first -> poses...; an item {"E"} keeps only the tool axis (turn free). Collision checked at every step (the held box from the
     second leg on). (start q, [path per leg]) or None."""
     s0 = ik.solve(side, first, q0)
@@ -50,14 +53,16 @@ def plan_legs(side, q0, first, poses, box=None):
         tor = E_.get("torso") if free else None                         # {"E", "torso": (squat, lean)}: the torso moves there along this leg
         E_ = E_["E"] if free else E_
         path = []
-        seg = line(prev, E_)
+        st = steps[len(legs)] if steps else (0.015, np.radians(5))
+        seg = line(prev, E_, *st)
+        jump = 0.35 * max(1.0, st[0] / 0.015, st[1] / np.radians(5))      # a joint may move this much between waypoints (more on coarse legs)
         t0 = {k: qq[k] for k in TORSO}
         t1 = None if tor is None else {k: v for k, v in _with_torso({}, tor).items() if k in TORSO}
         for i_, E in enumerate(seg):
             if t1:
                 qq = {**qq, **{k: t0[k] + (i_ + 1) / len(seg) * (t1[k] - t0[k]) for k in TORSO}}
             s_ = ik.solve(side, E, qq, free_yaw=free)
-            if s_ is None or max(abs(s_[k] - qq[k]) for k in s_) > 0.35:
+            if s_ is None or max(abs(s_[k] - qq[k]) for k in s_) > jump:
                 return None
             qq = {**qq, **s_}
             if collide.hits(qq, {side: box} if box and legs else None, first=True):
@@ -95,7 +100,7 @@ def socket_plan(side, q, T0, slot, torso, torso2=None):
             E_pre = E_place.copy()
             E_pre[2, 3] = E_lift[2, 3]
             box = (held @ _offset(0.0195), (0.084, 0.066, 0.039))
-            r = plan_legs(side, qt, Tp, [Tg, E_lift, {"E": E_pre, "torso": torso2 or torso}, E_pre, E_place], box)
+            r = plan_legs(side, qt, Tp, [Tg, E_lift, {"E": E_pre, "torso": torso2 or torso}, E_pre, E_place], box, [FINE, COARSE, COARSE, COARSE, FINE])
             if r:
                 return r, held, T_slot, box
     return None
@@ -123,7 +128,7 @@ def peg_plan(side, q, T0, Ts, torso, turns, torso2=None):
             E_high = E_over.copy()
             E_high[2, 3] = max(E_lift[2, 3], E_over[2, 3])
             box = (held @ _offset(0.0255), (0.072, 0.054, 0.051))
-            r = plan_legs(side, qt, Tp, [Tg, E_lift, {"E": E_high, "torso": torso2 or torso}, E_high, E_over], box)
+            r = plan_legs(side, qt, Tp, [Tg, E_lift, {"E": E_high, "torso": torso2 or torso}, E_high, E_over], box, [FINE, COARSE, COARSE, COARSE, FINE])
             if r:
                 return r, held, turn, box
     return None
@@ -151,10 +156,19 @@ def pair_free(q, plans):
     return True
 
 
-def schedule(kind, q, est, placed=None, only=None, taken=()):
+def turns_of(shape, key_known):
+    """Turns of the peg about its axis that fit the socket: any for round (30 deg steps), every 90 deg for square, the known one (or both when the key side is
+    a guess) for keyed / d_flat."""
+    if shape == "round":
+        return tuple(np.radians(range(0, 360, 30)))
+    if shape == "square":
+        return tuple(np.radians((0, 90, 180, 270)))
+    return (0.0,) if key_known else (0.0, np.pi)
+
+
+def schedule(kind, q, est, placed=None, only=None, taken=(), key_known=False, shapes=("round", "keyed")):
     """Phases [[(side, part, plan)]] for the two target parts of `kind`: both at once (either assignment) if possible, else one after the other. Sockets go to
     the slot on their arm's side (the second one, alone, to the free slot); pegs onto their shape's socket in `placed`."""
-    shapes = ("round", "keyed")
     if kind == "socket":
         items = [f"{sh}_socket" for sh in shapes if only is None or f"{sh}_socket" in only]
         planner = lambda s, n, t, slot=None: socket_plan(s, q, est[n], slot or SLOT[s], t[0], t[1])     # noqa: E731
@@ -163,7 +177,7 @@ def schedule(kind, q, est, placed=None, only=None, taken=()):
 
         def planner(s, n, t, slot=None):
             sh = n.split("_")[0]
-            return peg_plan(s, q, est[n], placed[f"{sh}_socket"], t[0], (0.0, np.pi) if sh == "keyed" else tuple(np.radians(range(0, 360, 30))), t[1])
+            return peg_plan(s, q, est[n], placed[f"{sh}_socket"], t[0], turns_of(sh, key_known), t[1])
     def ends(s, n, slot=None):
         """Torso poses from which the hand reaches the part (pick) and its target (place), by end-pose IK only: cheap pruning before any path."""
         T0 = est[n]
@@ -186,7 +200,7 @@ def schedule(kind, q, est, placed=None, only=None, taken=()):
                     goals.append(Ts @ inv(held))
             else:
                 sh = n.split("_")[0]
-                for turn in ((0.0, np.pi) if sh == "keyed" else np.radians(range(0, 360, 60))):
+                for turn in turns_of(sh, key_known)[::2 if sh in ("round", "square") else 1]:
                     goals.append(over(placed[f"{sh}_socket"], 0.045, turn) @ inv(held))
         place = [t for t in TORSOS if any(ik.solve(s, E, _with_torso(q, t)) for E in goals)]
         return sorted(((a, b) for a in pick for b in place), key=lambda ab: abs(ab[0][1] - ab[1][1]) + abs(ab[0][0] - ab[1][0]))
@@ -211,7 +225,7 @@ def schedule(kind, q, est, placed=None, only=None, taken=()):
         for sides in (("left", "right"), ("right", "left")):
             common = [t for t in pairs_of(sides[0], items[0]) if t in set(pairs_of(sides[1], items[1]))]
             for torso in common:
-                if time.time() - t0 > 2.0:
+                if time.time() - t0 > 1.0:
                     break
                 plans = [cached(s, it, torso) for s, it in zip(sides, items)]
                 if all(plans) and pair_free(q, dict(zip(sides, plans))):
@@ -246,7 +260,7 @@ def peg_tail(side, q, held, Ts, turns, box):
         E_high[2, 3] = max(E_cur[2, 3], E_over[2, 3])
         r = None
         for t2 in [None] + TORSOS:                                       # the torso may lean on towards the socket while carrying
-            r = plan_legs(side, q, E_cur, [{"E": E_high, "torso": t2}, E_high, E_over], box)
+            r = plan_legs(side, q, E_cur, [{"E": E_high, "torso": t2}, E_high, E_over], box, [COARSE, COARSE, FINE])
             if r:
                 break
         if r is None:
@@ -268,3 +282,42 @@ def straight(side, q, A, B, step=0.015):
         qq = {**qq, **s}
         path.append(qq)
     return path
+
+
+LAST_HIT = []
+
+
+def trajectory(q, segs, held=None, vmax=1.0, dt=1.0 / 60, tmin=0.0, check=True):
+    """One clock for both arms: each side's waypoints (segs {side: [q dict]}, starting from q) joined by a monotone cubic (PCHIP, no overshoot) over arc length,
+    both stretched to the slower side's duration (joint speed <= vmax rad/s), eased in and out; sampled every dt and collision checked at every sample (held
+    boxes as given). [{joint: value}] or None if a sample collides."""
+    from scipy.interpolate import PchipInterpolator
+    plans, T = {}, max(0.3, tmin)
+    for s, path in segs.items():
+        keys = ik.ARM[s] + TORSO
+        W = np.array([[q[k] for k in keys]] + [[p[k] for k in keys] for p in path])
+        d = np.r_[0.0, np.cumsum(np.abs(np.diff(W, axis=0)).max(axis=1))]
+
+        plans[s] = (keys, W, d)
+        T = max(T, d[-1] / vmax * 1.5)                                  # x1.5: the eased ends are slower than the middle
+    n = max(2, int(np.ceil(T / dt)))
+    u = np.linspace(0.0, 1.0, n + 1)[1:]
+    ease = 3 * u ** 2 - 2 * u ** 3
+    out = [dict() for _ in range(n)]
+    for s, (keys, W, d) in plans.items():
+        if len(d) < 2:
+            vals = np.repeat(W[-1:], n, axis=0)
+        else:                                                           # knots by waypoint index: the arms keep the pairing pair_free() checked
+            vals = PchipInterpolator(np.linspace(0.0, 1.0, len(W)), W, axis=0)(ease)
+        for i in range(n):
+            out[i].update(zip(keys, vals[i]))
+    for i in range(0, n, 2) if check else ():
+        h = collide.hits({**q, **out[i]}, held, first=True)
+        if h:
+            LAST_HIT[:] = [f"sample {i}/{n}: {h[0]}"]
+            return None
+    return out
+
+
+def last_hit():
+    return LAST_HIT[0] if LAST_HIT else ""
