@@ -25,6 +25,7 @@ class Kit:
         self.ARM = {s: [n for n in self.names if n.startswith(s + "_arm")] for s in ("left", "right")}
         self.note = ""
         self.cu_ms, self.blocked = [], []
+        self.waited = {}                                               # seconds the robot stood waiting for a computation, per step (kit.note)
         ABORT.unlink(missing_ok=True)
 
     def check(self):
@@ -92,6 +93,7 @@ class Kit:
             except Exception as e:                                     # noqa: BLE001
                 box["e"] = e
         th = threading.Thread(target=work, daemon=True)
+        t_wait = time.time()
         th.start()
         k = 0
         while th.is_alive():
@@ -99,10 +101,18 @@ class Kit:
             k += 1
             if k % 4 == 0:
                 self.bench.world.render()
+        key = (self.note or "?").split(":")[0] + ":" + ((self.note or "?").split(":")[1].split(" on ")[0].split(" to ")[0] if ":" in (self.note or "") else "")
+        self.waited[key] = self.waited.get(key, 0.0) + (time.time() - t_wait)
         self.check()
         if "e" in box:
             raise box["e"]
         return box.get("r")
+
+    def wait_report(self, top=8):
+        """Where the robot stood waiting for computations (IK, checks, planning, stereo), biggest first."""
+        tot = sum(self.waited.values())
+        items = sorted(self.waited.items(), key=lambda kv: -kv[1])[:top]
+        return f"waiting for computations {tot:.1f} s: " + ", ".join(f"{k.strip()} {v:.1f}" for k, v in items)
 
     def plan(self, fn, *args):
         import motion_client
@@ -154,7 +164,8 @@ class Kit:
         if pth is None:
             self.out.append(f"   no straight path for the {side} hand")
             return q, False
-        return self.move(q, {side: pth}, extra, held, tmin), True
+        q2 = self.move(q, {side: pth}, extra, held, tmin)
+        return q2, q2 is not q                                         # blocked: not done
 
     def route(self, q, goal):
         """A cuRobo joint path from q to joint values `goal` (both arms' waypoints, not played), or None. The planner is randomised: two tries."""

@@ -67,6 +67,7 @@ HELD_IDS = {s: list(HELD[s].values()) for s in HELD}
 PAIRS = ([(a, b) for a in ARM["left"] + HELD_IDS["left"] for b in ARM["right"] + HELD_IDS["right"]]
          + [(a, b) for s in ("left", "right") for a in ARM[s][:3] for b in TRUNK]
          + [(a, b) for s in ("left", "right") for a in UPPER[s] for b in ENV]
+         + [(a, b) for s in ("left", "right") for a in ARM[s] if a not in UPPER[s] for b in ENV[:1]]   # hands / fingers / FT sensors vs the table top
          + [(a, b) for s in ("left", "right") for a in ARM[s] + HELD_IDS[s] for b in list(OBST.values()) + list(OBST_T.values())])
 for a, b in PAIRS:
     GEOM.addCollisionPair(pin.CollisionPair(a, b))
