@@ -38,7 +38,7 @@ def run(bench, job):
     q = kit.q_now()
     TORSOS = [(sq, lean) for lean in (0.2, 0.35, 0.5, 0.65) for sq in (0.85, 0.75, 0.6)]
     TORSO_KEYS = ("torso_1", "torso_2", "torso_3")
-    SLOTS = {"left": [(0.665, 0.04), (0.665, 0.12)], "right": [(0.665, -0.04), (0.665, -0.12)]}
+    SLOTS = {k: [tuple(v)] for k, v in skills.SLOTS.items()}           # the same slots RViz draws as guides (skills.SLOTS)
     used = []
     H = np.array([0.42, 0.0, 1.05])                                    # the handover spot, in front of the chest
 
@@ -140,11 +140,7 @@ def run(bench, job):
         kit.obstacles([name])
         free = [sl for sl in SLOTS[side] if sl not in used]
 
-        def along_x(yaw_):
-            T_ = np.eye(4)
-            T_[:3, :3] = R.from_euler("z", yaw_).as_matrix()
-            return abs((T_ @ inv(held))[0, 0])
-        yaws = sorted(np.radians((0, 90, 180, 270)), key=along_x)       # fingers clear of the bin's near wall first
+        yaws = (0.0, np.pi)                                            # the socket's long side (84 mm) always along base x: fingers fit whichever pair is held
         for slot, yaw in [(sl, y_) for sl in free for y_ in yaws]:
             T_slot = np.eye(4)
             T_slot[:3, :3] = R.from_euler("z", yaw).as_matrix()
