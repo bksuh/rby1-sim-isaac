@@ -20,6 +20,9 @@ def write(**kw):
     os.replace(tmp, PATH)
 
 
+_VIEWS = {}
+
+
 def truth(names=None):
     """{part name: 4x4 list} of the parts' true poses (Isaac side)."""
     from isaacsim.core.prims import RigidPrim
@@ -27,8 +30,10 @@ def truth(names=None):
     from scipy.spatial.transform import Rotation
     out = {}
     for n in names or PARTS:
-        v = RigidPrim("/World/Parts/" + n)
-        v.initialize()
+        v = _VIEWS.get(n)
+        if v is None:                                                  # made once (re-creating and initialising ten prims per snapshot cost seconds)
+            v = _VIEWS[n] = RigidPrim("/World/Parts/" + n)
+            v.initialize()
         (p,), (qw,) = v.get_world_poses()
         T = np.eye(4)
         T[:3, :3] = Rotation.from_quat(np.asarray(qw)[[1, 2, 3, 0]]).as_matrix()
@@ -53,7 +58,7 @@ def snapshot(bench, est=None, note=None, targets=None, labels=None):
     write(**kw)
 
 
-def cloud(depth, rgb, K, T_cam, step=2, zmax=1.5):
+def cloud(depth, rgb, K, T_cam, step=4, zmax=1.5):
     """A stereo look as coloured base-frame points for RViz (/stereo_cloud via rviz/live.py): every `step`-th pixel, float32 (x, y, z, rgb packed)."""
     v, u = np.mgrid[0:depth.shape[0]:step, 0:depth.shape[1]:step]
     z = depth[v, u]

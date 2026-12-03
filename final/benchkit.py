@@ -12,7 +12,7 @@ ABORT = pathlib.Path(__file__).with_name(".abort")   # touch this file to stop t
 
 
 class Kit:
-    VMAX = 1.8                                                         # joint speed limit of every played spline [rad/s] (was 1.0)
+    VMAX = 2.0                                                         # joint speed limit of every played spline [rad/s] (was 1.0)
     def __init__(self, bench, out):
         import ik
         import robot as RB
@@ -96,11 +96,13 @@ class Kit:
         t_wait = time.time()
         th.start()
         k = 0
+        t_r = 0.0
         while th.is_alive():
             self.bench.advance(1)
             k += 1
-            if k % 4 == 0:
+            if time.time() - t_r > 0.1:                                # render at most every 0.1 s while waiting
                 self.bench.world.render()
+                t_r = time.time()
         key = (self.note or "?").split(":")[0] + ":" + ((self.note or "?").split(":")[1].split(" on ")[0].split(" to ")[0] if ":" in (self.note or "") else "")
         self.waited[key] = self.waited.get(key, 0.0) + (time.time() - t_wait)
         self.check()
@@ -115,8 +117,13 @@ class Kit:
         return f"waiting for computations {tot:.1f} s: " + ", ".join(f"{k.strip()} {v:.1f}" for k, v in items)
 
     def plan(self, fn, *args):
+        """A call to the motion server (IK, checks, straight lines: milliseconds): called directly, not through wait()'s thread + stepping + rendering."""
         import motion_client
-        return self.wait(motion_client.call, fn, *args)
+        t_ = time.time()
+        r = motion_client.call(fn, *args)
+        key = (self.note or "?").split(":")[0] + ": planning"
+        self.waited[key] = self.waited.get(key, 0.0) + (time.time() - t_)
+        return r
 
     # ---- motion
     def play(self, q, samples, extra):
@@ -170,7 +177,7 @@ class Kit:
     def route(self, q, goal):
         """A cuRobo joint path from q to joint values `goal` (both arms' waypoints, not played), or None. The planner is randomised: two tries."""
         import curobo_client
-        r = self.wait(curobo_client.plan_js, q, goal) or self.wait(curobo_client.plan_js, q, goal)
+        r = self.wait(curobo_client.plan_js, q, goal)                   # one call (it makes several attempts itself)
         if r is None:
             v = self.wait(curobo_client.valid, [q, {**q, **goal}])
             hit = ("" if v and v[1] else f", our checker at the goal: {self.plan('hits', {**q, **goal})}") + ("" if v and v[0] else f", at the start: {self.plan('hits', q)}")
@@ -198,7 +205,7 @@ class Kit:
     def traj(self, q, goal):
         """cuRobo's own time-parameterised joint trajectory q -> goal resampled at the play rate (1/60 s), or None. Two tries (the planner is randomised)."""
         import curobo_client
-        r = self.wait(curobo_client.plan_js, q, goal) or self.wait(curobo_client.plan_js, q, goal)
+        r = self.wait(curobo_client.plan_js, q, goal)
         if r is None:
             v = self.wait(curobo_client.valid, [q, {**q, **goal}])
             hit = ("" if v and v[1] else f", our checker at the goal: {self.plan('hits', {**q, **goal})}") + ("" if v and v[0] else f", at the start: {self.plan('hits', q)}")
@@ -222,6 +229,9 @@ class Kit:
             q = self.escape(q)
         smp = self.traj(q, goal)
         if smp is None:
+            v = self.wait(curobo_client.valid, [{**q, **goal}])
+            if v and not v[0]:                                         # the goal itself collides: no detour helps
+                return q, False
             home = {k: RB_.WORK[k] for k in goal if k in RB_.WORK}
             if max(abs(q[k] - home[k]) for k in home) > 0.05:
                 s1 = self.traj(q, home)

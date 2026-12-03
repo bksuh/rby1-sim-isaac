@@ -112,8 +112,8 @@ def _solve_pin(side, Tt, q, x, lo, hi, iters, w_rot, tol, free_yaw):
             e = np.r_[Tt[:3, 3] - P[:3, 3], w_rot * rotvec(Tt[:3, :3] @ P[:3, :3].T)]
         if np.linalg.norm(e[:3]) < tol[0] and np.linalg.norm(e[3:]) < tol[1] * max(w_rot, 1e-9) + (1e9 if w_rot == 0 else 0):
             return dict(zip(names, x))
-        if it == 40 and np.linalg.norm(e[:3]) > 0.03:
-            return None
+        if it == 40 and np.linalg.norm(e[:3]) > 0.03 or it == 80 and (np.linalg.norm(e[:3]) > 0.005 or np.linalg.norm(e[3:]) > np.radians(10) * max(w_rot, 1e-9)):
+            return None                                                # not converging: give up instead of running all the iterations
         Jf = _pin.computeFrameJacobian(_MODEL, _DATA, qv, fid, _pin.ReferenceFrame.LOCAL_WORLD_ALIGNED)[:, vi]
         J = np.vstack([Jf[:3], w_rot * (np.cross(np.cross(Jf[3:].T, P[:3, 2]), Tt[:3, 2]).T if free_yaw else Jf[3:])])
         dx = J.T @ np.linalg.solve(J @ J.T + 0.005 * np.eye(6), e)
