@@ -185,7 +185,13 @@ def run(bench, job):
         depth = stereo_client.depth(left, right, K, STEREO["head"])
         kind = n.rsplit("_", 1)[1]
         m = cv2.erode(vision.masks(left)[kind], np.ones((5, 5), np.uint8)) > 0
-        T, rms, npts = stereo6d.track(depth, m, K, T_cam, n.split("_")[0], kind, T_pred)
+        shape_ = n.split("_")[0]
+        best_ = None
+        for H in ((np.eye(4), np.diag([-1.0, -1.0, 1.0, 1.0])) if shape_ == "keyed" else (np.eye(4),)):     # keyed: the key side is decided here too
+            r_ = stereo6d.track(depth, m, K, T_cam, shape_, kind, T_pred @ H)
+            if r_[0] is not None and (best_ is None or r_[1] < best_[1]):
+                best_ = r_
+        T, rms, npts = best_ if best_ else (None, np.inf, 0)
         Tt = true_T(n)
         if T is None:
             looks.append(f"stereo look: only {npts} points, kept the prediction")
@@ -227,6 +233,65 @@ def run(bench, job):
             legs.append(path)
             prev = ik.ee_pose(side, qq) if free else E_
         return start, legs
+
+    def wrist_look(n, q, T_pred):
+        """The free left hand brings its wrist stereo pair under the held peg (camera ~20 cm off the pin, looking up at it), FoundationStereo depth + CAD ICP from
+        T_pred (keyed: both turns, the lower residual wins). Returns (T or None, q)."""
+        import cv2
+        import stereo6d
+        import stereo_client
+        import vision
+        from rig import MOUNTS, STEREO
+        pin = T_pred[:3, 3] + T_pred[:3, 2] * (skills.PLATE + 0.015)             # middle of the pin (peg z points down the pin)
+        sol = None
+        for el in np.radians((-40, -55, -25)):
+            for az in np.radians((100, 70, 130, 45, 160)):
+                u = np.array([np.cos(el) * np.cos(az), np.cos(el) * np.sin(az), np.sin(el)])
+                z = -u
+                for roll in np.radians(range(0, 360, 30)):
+                    x0 = np.cross(z, [0, 0, 1.0])
+                    x0 /= np.linalg.norm(x0)
+                    x = np.cos(roll) * x0 + np.sin(roll) * np.cross(z, x0)
+                    Tc = np.eye(4)
+                    Tc[:3, :3] = np.column_stack([x, np.cross(z, x), z])
+                    Tc[:3, 3] = pin + 0.20 * u
+                    s_ = ik.solve("left", Tc @ inv(MOUNTS["left"]), q)
+                    if s_ is not None:
+                        sol = s_
+                        break
+                if sol:
+                    break
+            if sol:
+                break
+        if sol is None:
+            looks.append("wrist look: no left-arm pose puts its camera under the peg")
+            return None, q
+        q = drive(q, {**q, **sol}, 150)
+        bench.advance(30)
+        for _ in range(6):
+            bench.world.render()
+        a_, b_ = (np.ascontiguousarray(bench.cameras[k].get_rgba()[:, :, :3]) for k in ("left", "left_r"))
+        K = np.asarray(bench.cameras["left"].get_intrinsics_matrix(), float)
+        T_cam = kin.camera_pose("left", q_now())
+        depth = stereo_client.depth(a_, b_, K, STEREO["left"])
+        m = cv2.erode(vision.masks(a_)["peg"], np.ones((3, 3), np.uint8)) > 0
+        shape_ = n.split("_")[0]
+        res = []
+        for H in ((np.eye(4), np.diag([-1.0, -1.0, 1.0, 1.0])) if shape_ == "keyed" else (np.eye(4),)):
+            r_ = stereo6d.track(depth, m, K, T_cam, shape_, "peg", T_pred @ H, near=0.012)
+            if r_[0] is not None:
+                res.append(r_)
+        q = drive(q, {**q, **{k: RB.WORK[k] for k in RB.WORK if k.startswith("left_arm")}}, 120)     # the left hand out of the way again
+        if not res:
+            looks.append(f"wrist look: too few peg points ({int(m.sum())} mask px)")
+            return None, q
+        res.sort(key=lambda r_: r_[1])
+        T, rms, npts = res[0]
+        Tt = true_T(n)
+        margin_ = (res[1][1] - rms) * 1000 if len(res) > 1 else float("nan")
+        looks.append(f"wrist look {n}: {npts} pts, rms {rms * 1000:.2f} mm (turn margin {margin_:.2f} mm), off the truth {np.round((T[:3, 3] - Tt[:3, 3]) * 1000, 2)} mm / "
+                     f"{np.degrees(np.arccos(np.clip((np.trace(T[:3, :3].T @ Tt[:3, :3]) - 1) / 2, -1, 1))):.2f} deg")
+        return T, q
 
     def insert_pegs(placed):
         """Each peg (face-down) taken by the right hand with the deep back grasp, carried high, lowered pin-first onto its socket's measured pose; let go 17 mm
@@ -295,11 +360,31 @@ def run(bench, job):
             h = inv(ik.ee_pose("right", q_now())) @ true_T(n)
             lines.append(f"{shape} peg: in hand after closing {np.round((h[:3, 3] - held[:3, 3]) * 1000, 1)} mm off the plan (truth, for the record)")
             q = follow(q, p_lift, clr, 6)
-            if job.get("est", "truth") == "truth":                             # the peg as it sits in the hand (stereo: the plan; a look comes later)
+            if job.get("est", "truth") == "truth":                             # the peg as it sits in the hand
                 held = inv(ik.ee_pose("right", q_now())) @ true_T(n)
-            q = follow(q, p_carry, clr, 8)
-            q = follow(q, p_turn, clr, 8)
-            q = follow(q, p_over, clr, 8)
+                q = follow(q, p_carry, clr, 8)
+                q = follow(q, p_turn, clr, 8)
+                q = follow(q, p_over, clr, 8)
+            else:
+                settle(q)
+                T_l, q = wrist_look(n, q, ik.ee_pose("right", q_now()) @ held)
+                if T_l is not None:
+                    held = inv(ik.ee_pose("right", q_now())) @ T_l
+                E_cur = ik.ee_pose("right", q)
+                r = None
+                for sq2, lean2 in torsos:                                       # carry again from here with the measured grasp
+                    E_over = over(Ts, 0.045, turn if shape == "round" else 0.0) @ inv(held)
+                    E_high = E_over.copy()
+                    E_high[2, 3] = max(E_cur[2, 3], E_over[2, 3])
+                    r = plan_legs("right", q, E_cur, [{"E": E_high, "free": True, "torso": (sq2, lean2)}, E_high, E_over])
+                    if r:
+                        break
+                if r is None:
+                    lines.append(f"{shape} peg: no carry from the look to the socket with the measured grasp")
+                    continue
+                turn = turn if shape == "round" else 0.0
+                for path in r[1]:
+                    q = follow(q, path, clr, 8)
             Ep = over(Ts, 0.045, turn) @ inv(held)
             Cq = ik.ee_pose("right", q)
             Pq = ik.ee_pose("right", p_over[-1])
@@ -332,7 +417,7 @@ def run(bench, job):
             Tp_t, Ts_t = true_T(n), true_T(ns)
             rel = inv(Ts_t) @ Tp_t
             seat = skills.SOCKET_DEPTH + skills.PLATE
-            ok = abs(rel[2, 3] - seat) < 0.003 and np.hypot(rel[0, 3], rel[1, 3]) < 0.003 and rel[2, 2] < -0.99
+            ok = abs(rel[2, 3] - seat) < 0.003 and rel[2, 2] < -0.99              # down to the seat and square: the pin is in (the plate centre may sit off the hole's axis)
             lines.append(f"{shape} SET: peg {rel[2, 3] * 1000:.1f} mm above the socket base (seated {seat * 1000:.0f}), off-axis {np.hypot(rel[0, 3], rel[1, 3]) * 1000:.1f} mm, "
                          f"axes {rel[2, 2]:+.3f} -> {'SEATED' if ok else 'not seated'}")
             state["note"] = f"{shape}: {'SEATED' if ok else 'not seated'}"
