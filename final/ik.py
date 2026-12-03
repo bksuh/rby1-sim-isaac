@@ -32,9 +32,10 @@ def ee_pose(side, q):
     return EE[side].pose(q)
 
 
-def solve(side, T, q, margin=0.05, iters=120, w_rot=1.0, tol=(5e-4, np.radians(0.3))):
+def solve(side, T, q, margin=0.05, iters=120, w_rot=1.0, tol=(5e-4, np.radians(0.3)), free_yaw=False):
     """Arm joint values {name: rad} (physical) that bring the ee frame to the 4x4 pose T, starting from the full joint dict q; None if it does not converge within the tolerances.
-    `w_rot` weights the orientation error (0: position only)."""
+    `w_rot` weights the orientation error (0: position only). free_yaw: only the ee z axis must match T's (tool vertical for a top-down move); the turn about it is
+    the arm's choice (5 constraints, one spare degree of freedom)."""
     names = ARM[side]
     lo = np.array([LIMITS[n][0] for n in names]) + margin
     hi = np.array([LIMITS[n][1] for n in names]) - margin
@@ -43,7 +44,7 @@ def solve(side, T, q, margin=0.05, iters=120, w_rot=1.0, tol=(5e-4, np.radians(0
     for it in range(iters):
         full.update(zip(names, x))
         P = EE[side].pose(full)
-        e = np.r_[T[:3, 3] - P[:3, 3], w_rot * rotvec(T[:3, :3] @ P[:3, :3].T)]
+        e = np.r_[T[:3, 3] - P[:3, 3], w_rot * (np.cross(T[:3, 2], P[:3, 2]) if free_yaw else rotvec(T[:3, :3] @ P[:3, :3].T))]
         if np.linalg.norm(e[:3]) < tol[0] and np.linalg.norm(e[3:]) < tol[1] * max(w_rot, 1e-9) + (1e9 if w_rot == 0 else 0):
             return dict(zip(names, x))
         if it == 40 and np.linalg.norm(e[:3]) > 0.03:                 # still 3 cm off after 40 steps: out of reach (saves the other 80 on hopeless targets)
@@ -54,7 +55,7 @@ def solve(side, T, q, margin=0.05, iters=120, w_rot=1.0, tol=(5e-4, np.radians(0
             d[n] = full[n] + 1e-5
             Pd = EE[side].pose(d)
             J[:3, i] = (Pd[:3, 3] - P[:3, 3]) / 1e-5
-            J[3:, i] = w_rot * rotvec(Pd[:3, :3] @ P[:3, :3].T) / 1e-5
+            J[3:, i] = w_rot * (np.cross(Pd[:3, 2] - P[:3, 2], T[:3, 2]) if free_yaw else rotvec(Pd[:3, :3] @ P[:3, :3].T)) / 1e-5
         dx = J.T @ np.linalg.solve(J @ J.T + 0.005 * np.eye(6), e)
         x = np.clip(x + np.clip(dx, -0.25, 0.25), lo, hi)
     return None

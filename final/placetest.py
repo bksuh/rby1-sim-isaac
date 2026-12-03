@@ -18,7 +18,7 @@ def run(bench, job):
     import skills
     import stereo6d
     import stereo_view
-    for m in (grasp, skills, rviz_live, stereo6d, stereo_view):
+    for m in (ik, grasp, skills, rviz_live, stereo6d, stereo_view):
         importlib.reload(m)
     from isaacsim.core.prims import RigidPrim
     from layout import PARTS, TABLE, body_corners
@@ -27,7 +27,8 @@ def run(bench, job):
     names = list(bench.names)
     rng = np.random.default_rng(int(job.get("seed", 1)))
     dev_run.reset(bench, int(job.get("seed", 1)), test=True)
-    for k, n in enumerate(p for p in PARTS if not p.endswith("socket") or p.split("_")[0] not in skills.SLOTS):
+    keep = {f"{sh}_socket" for sh in skills.SLOTS} | ({f"{sh}_peg" for sh in skills.SLOTS} if job.get("insert") else set())
+    for k, n in enumerate(p for p in PARTS if p not in keep):
         v = RigidPrim("/World/Parts/" + n)
         v.initialize()
         v.set_world_poses(np.array([[2.0 + 0.2 * k, 2.0, 0.1]], np.float32))
@@ -40,6 +41,15 @@ def run(bench, job):
         lo = R.apply(body_corners(n)).min(axis=0)
         v.set_world_poses(np.array([[x, y, TABLE - lo[2] + 0.001]], np.float32), np.array([R.as_quat()[[3, 0, 1, 2]]], np.float32))
         v.set_velocities(np.zeros((1, 6), np.float32))
+    if job.get("insert"):                                                      # the pegs face-down (pin to the table) in the peg zone
+        for shape, (x, y) in {"round": (0.40, -0.14), "keyed": (0.48, -0.28)}.items():
+            n = f"{shape}_peg"
+            v = RigidPrim("/World/Parts/" + n)
+            v.initialize()
+            R = Rotation.from_euler("z", rng.uniform(-np.pi, np.pi)) * Rotation.from_euler("x", 180, degrees=True)
+            lo = R.apply(body_corners(n)).min(axis=0)
+            v.set_world_poses(np.array([[x, y, TABLE - lo[2] + 0.001]], np.float32), np.array([R.as_quat()[[3, 0, 1, 2]]], np.float32))
+            v.set_velocities(np.zeros((1, 6), np.float32))
     full = np.array([RB.WORK.get(n, bench.home[k]) for k, n in enumerate(names)], np.float32)[None]
     bench.arm.set_joint_positions(full)
     bench.arm.set_joint_position_targets(full)
@@ -53,7 +63,7 @@ def run(bench, job):
         return dict(zip(names, [float(v) for v in bench.arm.get_joint_positions()[0]]))
 
     comp = {}                                   # sag compensation [rad] added to the commanded arm / torso joints: the PD drives stop short under gravity (~1 cm at the hand)
-    LOOP = [n for n in names if n.startswith(("torso", "left_arm"))]
+    LOOP = [n for n in names if n.startswith(("torso", "left_arm", "right_arm"))]
 
     def drive(q_from, q_to, ticks, learn=0.0):
         for k in range(1, ticks + 1):
@@ -99,14 +109,16 @@ def run(bench, job):
         Ks[:2, 2] = (K[:2, 2] + 0.5) / 2 - 0.5
         inst = sam_client.parts(small)
         sam_client.close()
-        found = [d for d in scan.scan(small, Ks, T_cam, instances=inst) if d["kind"] == "socket"]
+        kind = n.rsplit("_", 1)[1]
+        found = [d for d in scan.scan(small, Ks, T_cam, instances=inst) if d["kind"] == kind]
         Tt = true_T(n)                                                     # which scanned socket is this one: the nearest (bench bookkeeping only)
         d = min(found, key=lambda d: np.linalg.norm(d["T"][:2, 3] - Tt[:2, 3]))
         import cv2
-        sil = scan._full_silhouette("socket", d["T"], Ks, T_cam, small.shape[:2])
-        m = max((i for i in inst if i["kind"] == "socket"), key=lambda i: (i["mask"] & sil).sum())["mask"]
+        sil = scan._full_silhouette(kind, d["T"], Ks, T_cam, small.shape[:2])
+        m = max((i for i in inst if i["kind"] == kind), key=lambda i: (i["mask"] & sil).sum())["mask"]
         m = cv2.erode(cv2.resize(m.astype(np.uint8), (1280, 960), interpolation=cv2.INTER_NEAREST), np.ones((5, 5), np.uint8)) > 0
-        T, _, _, _ = stereo6d.fit(depth, K, T_cam, m, n.split("_")[0], "socket", d["T"])
+        T, lab, costs, sure = stereo6d.fit(depth, K, T_cam, m, n.split("_")[0], kind, d["T"])
+        looks.append(f"scan {n}: {lab} ({'sure' if sure else 'unsure'}), off the truth {np.round((T[:3, 3] - Tt[:3, 3]) * 1000, 2)} mm")
         return T
 
     LIFT = 0.15
@@ -125,10 +137,10 @@ def run(bench, job):
             out_.append(E)
         return out_
 
-    def ik_path(poses, q):
+    def ik_path(poses, q, side="left"):
         path = []
         for E in poses:
-            s_ = ik.solve("left", E, q, margin=0.01, iters=400)                       # the plan may already sit inside the default 0.05 rad margin
+            s_ = ik.solve(side, E, q, margin=0.01, iters=400)                       # the plan may already sit inside the default 0.05 rad margin
             if s_ is None:
                 np.save("/tmp/rt758_dev/ik_fail.npy", {"E": E, "q": q}, allow_pickle=True)
                 raise RuntimeError("no IK on the way")
@@ -171,8 +183,9 @@ def run(bench, job):
         K = np.asarray(bench.cameras["head"].get_intrinsics_matrix(), float)
         T_cam = kin.camera_pose("head", q_now())
         depth = stereo_client.depth(left, right, K, STEREO["head"])
-        m = cv2.erode(vision.masks(left)["socket"], np.ones((5, 5), np.uint8)) > 0
-        T, rms, npts = stereo6d.track(depth, m, K, T_cam, n.split("_")[0], "socket", T_pred)
+        kind = n.rsplit("_", 1)[1]
+        m = cv2.erode(vision.masks(left)[kind], np.ones((5, 5), np.uint8)) > 0
+        T, rms, npts = stereo6d.track(depth, m, K, T_cam, n.split("_")[0], kind, T_pred)
         Tt = true_T(n)
         if T is None:
             looks.append(f"stereo look: only {npts} points, kept the prediction")
@@ -187,7 +200,147 @@ def run(bench, job):
             q = drive(q, {**qq, **op_cl}, ticks_per)
         return q
 
+    def plan_legs(side, q0, first, poses):
+        """IK along straight legs first -> poses[0] -> poses[1] ...: [path per leg] or None (no IK or a joint jump)."""
+        s0 = ik.solve(side, first, q0)
+        if s0 is None:
+            return None
+        qq, legs, prev = {**q0, **s0}, [], first
+        start = dict(qq)
+        for E_ in poses:
+            free, tor = False, None
+            if isinstance(E_, dict):                                            # {"E", "free": tool vertical / turn free, "torso": (squat, lean) reached along the leg}
+                free, tor, E_ = E_.get("free", False), E_.get("torso"), E_["E"]
+            path = []
+            seg = line(prev, E_)
+            t0 = {k: qq[k] for k in ("torso_1", "torso_2", "torso_3")}
+            t1 = None if tor is None else {"torso_1": tor[0], "torso_2": -2 * tor[0], "torso_3": tor[0] + tor[1]}
+            for i_, E in enumerate(seg):
+                if t1:
+                    u_ = (i_ + 1) / len(seg)
+                    qq = {**qq, **{k: t0[k] + u_ * (t1[k] - t0[k]) for k in t0}}
+                s_ = ik.solve(side, E, qq, free_yaw=free)
+                if s_ is None or max(abs(s_[k] - qq[k]) for k in s_) > 0.35:
+                    return None
+                qq = {**qq, **s_}
+                path.append(dict(qq))
+            legs.append(path)
+            prev = ik.ee_pose(side, qq) if free else E_
+        return start, legs
+
+    def insert_pegs(placed):
+        """Each peg (face-down) taken by the right hand with the deep back grasp, carried high, lowered pin-first onto its socket's measured pose; let go 17 mm
+        above seated (the fingertips stay off the socket), it drops home. Blocked (the hand stops short) -> up and the other turn (keyed)."""
+        g1, g2 = RB.FINGERS["right"]
+        opr, clr = {g1: -0.05, g2: 0.05}, {g1: -(0.054 / 2 - 0.015), g2: 0.054 / 2 - 0.015}
+        lines = []
+
+        def over(Ts, gap, turn):
+            M = np.eye(4)
+            M[:3, :3] = np.diag([1.0, -1.0, -1.0])
+            M[2, 3] = skills.SOCKET_DEPTH + skills.PLATE + gap
+            Rt = np.eye(4)
+            Rt[:3, :3] = Rotation.from_euler("z", turn).as_matrix()
+            return Ts @ M @ Rt
+
+        for shape in skills.SLOTS:
+            n, ns = f"{shape}_peg", f"{shape}_socket"
+            if shape not in placed:
+                continue
+            Ts = placed[shape]
+            q = drive(q_now(), {**RB.WORK, **opr, f1: -0.05, f2: 0.05}, 60)
+            Tp0 = estimate(n)
+            cands = grasp.grasps("peg", Tp0, deep=True)[0]
+            pres = grasp.grasps("peg", Tp0, standoff=0.08, deep=True)[0]
+            plan = None
+            turns = (0.0, np.pi) if shape == "keyed" else tuple(np.radians(range(0, 360, 30)))      # keyed: the believed turn first; round: any
+            combos = ([(t, sl, c) for t in turns for sl in torsos for c in range(len(cands))] if shape == "keyed"
+                      else [(t, sl, c) for sl in torsos for c in range(len(cands)) for t in turns])
+            reach = {}                                                         # torsos from which the hand reaches the peg / the pose over the socket
+            for turn, (sq, lean), c in combos:
+                Tg, Tp = cands[c], pres[c]
+                held = inv(Tg) @ Tp0
+                E_over = over(Ts, 0.045, turn) @ inv(held)
+                E_lift = Tg.copy()
+                E_lift[2, 3] += LIFT
+                E_high = E_over.copy()
+                E_high[2, 3] = max(E_lift[2, 3], E_over[2, 3])
+                qt = {**q, "torso_1": sq, "torso_2": -2 * sq, "torso_3": sq + lean}
+                key = ("pick", sq, lean, c)
+                if key not in reach:
+                    reach[key] = plan_legs("right", qt, Tp, [Tg, E_lift])
+                if reach[key] is None:
+                    continue
+                for sq2, lean2 in torsos:                                       # carry with the torso moving to one that reaches the socket
+                    q_lift = reach[key][1][-1][-1]
+                    if ik.solve("right", E_over, {**q_lift, "torso_1": sq2, "torso_2": -2 * sq2, "torso_3": sq2 + lean2}) is None:
+                        continue
+                    r = plan_legs("right", q_lift, E_lift, [{"E": E_high, "free": True, "torso": (sq2, lean2)}, E_high, E_over])
+                    if r and shape == "keyed" and ik.solve("right", over(Ts, 0.045, turn + np.pi) @ inv(held), r[1][-1][-1], margin=0.01) is None:
+                        r = None
+                    if r:
+                        plan = ((reach[key][0], reach[key][1] + r[1]), held, turn)
+                        break
+                if plan:
+                    break
+            if plan is None:
+                lines.append(f"{shape} peg: no torso / grasp reaches both the peg and its socket")
+                continue
+            (q_pre, (p_down, p_lift, p_carry, p_turn, p_over)), held, turn = plan
+            state["note"] = f"{shape} peg -> socket"
+            q = drive(q, {**q_pre, **opr}, 150)
+            q = follow(q, p_down, opr, 8)
+            q = drive(q, {**q, **clr}, 25)
+            bench.advance(40)
+            h = inv(ik.ee_pose("right", q_now())) @ true_T(n)
+            lines.append(f"{shape} peg: in hand after closing {np.round((h[:3, 3] - held[:3, 3]) * 1000, 1)} mm off the plan (truth, for the record)")
+            q = follow(q, p_lift, clr, 6)
+            if job.get("est", "truth") == "truth":                             # the peg as it sits in the hand (stereo: the plan; a look comes later)
+                held = inv(ik.ee_pose("right", q_now())) @ true_T(n)
+            q = follow(q, p_carry, clr, 8)
+            q = follow(q, p_turn, clr, 8)
+            q = follow(q, p_over, clr, 8)
+            Ep = over(Ts, 0.045, turn) @ inv(held)
+            Cq = ik.ee_pose("right", q)
+            Pq = ik.ee_pose("right", p_over[-1])
+            lines.append(f"   debug: commanded vs planned over pose {np.linalg.norm(Cq[:3, 3] - Ep[:3, 3]) * 1000:.1f} mm "
+                         f"{np.degrees(Rotation.from_matrix(Cq[:3, :3].T @ Ep[:3, :3]).magnitude()):.2f} deg; path end vs planned "
+                         f"{np.degrees(Rotation.from_matrix(Pq[:3, :3].T @ Ep[:3, :3]).magnitude()):.2f} deg; legs {[len(x) for x in (p_down, p_lift, p_carry, p_turn, p_over)]}")
+            for attempt, tn in enumerate((turn, turn + np.pi) if shape == "keyed" else (turn,)):
+                E_over = over(Ts, 0.045, tn) @ inv(held)
+                try:
+                    q = follow(q, ik_path(line(ik.ee_pose("right", q), E_over), q, "right"), clr, 8)
+                except RuntimeError as e:
+                    lines.append(f"   {e} (to the turn {np.degrees(tn):.0f})")
+                    break
+                settle(q)
+                E_rel = over(Ts, 0.017, tn) @ inv(held)
+                q = follow(q, ik_path(line(E_over, E_rel, step=0.001), q, "right"), clr, 5)
+                bench.advance(30)
+                short = ik.ee_pose("right", q_now())[2, 3] - E_rel[2, 3]
+                lines.append(f"   try {attempt + 1} (turn {np.degrees(tn) % 360:.0f} deg): hand {short * 1000:+.1f} mm from where it was sent at release height")
+                if short < 0.004:
+                    break
+                q = follow(q, ik_path(line(ik.ee_pose("right", q), E_over), q, "right"), clr, 6)
+            q = drive(q, {**q, g1: q[g1] - 0.006, g2: q[g2] + 0.006}, 40)
+            bench.advance(60)
+            q = drive(q, {**q, **opr}, 30)
+            E_up = ik.ee_pose("right", q)
+            E_up[2, 3] += 0.10
+            q = follow(q, ik_path(line(ik.ee_pose("right", q), E_up), q, "right"), opr, 6)
+            bench.advance(120)
+            Tp_t, Ts_t = true_T(n), true_T(ns)
+            rel = inv(Ts_t) @ Tp_t
+            seat = skills.SOCKET_DEPTH + skills.PLATE
+            ok = abs(rel[2, 3] - seat) < 0.003 and np.hypot(rel[0, 3], rel[1, 3]) < 0.003 and rel[2, 2] < -0.99
+            lines.append(f"{shape} SET: peg {rel[2, 3] * 1000:.1f} mm above the socket base (seated {seat * 1000:.0f}), off-axis {np.hypot(rel[0, 3], rel[1, 3]) * 1000:.1f} mm, "
+                         f"axes {rel[2, 2]:+.3f} -> {'SEATED' if ok else 'not seated'}")
+            state["note"] = f"{shape}: {'SEATED' if ok else 'not seated'}"
+            rviz_live.snapshot(bench, targets=state["targets"], note=state["note"])
+        return lines + looks
+
     torsos = [(sq, lean) for lean in (0.5, 0.65, 0.35) for sq in (0.6, 0.75, 0.85)]
+    placed = {}
     for shape, (sx, sy) in skills.SLOTS.items():
         n = f"{shape}_socket"
         q = drive(q_now(), {**RB.WORK, f1: -0.05, f2: 0.05}, 60)              # back to the working posture, hand open (the scan pose for est=stereo is set there)
@@ -267,8 +420,7 @@ def run(bench, job):
         q = follow(q, ik_path(line(E_pre, E_hover), q), cl, 10)
         resid = settle(q)
         phases.append(f"hover: joints within {np.degrees(resid):.2f} deg of the command after the sag loop")
-        Tm = measure(n, ik.ee_pose("left", q_now()) @ held_m, q)
-        resid = settle(q)
+        Tm = true_T(n) if job.get("est", "truth") == "truth" else ik.ee_pose("left", q_now()) @ held_m   # stereo: no hover look (the held socket shows one face)
         err = T_slot[:3, 3] - Tm[:3, 3]
         dyaw = np.arctan2(Tm[:3, 0] @ T_slot[:3, 1] - Tm[:3, 1] @ T_slot[:3, 0], Tm[:3, 0] @ T_slot[:3, 0] + Tm[:3, 1] @ T_slot[:3, 1])
         if np.hypot(err[0], err[1]) > 0.006 or abs(dyaw) > np.radians(3):                # a correction this big is the look's error, not the hand's
@@ -309,8 +461,8 @@ def run(bench, job):
         bench.advance(120)
         moved = (true_T(n)[:3, 3] - T_rel[:3, 3]) * 1000
         phases.append(f"hand away: socket moved {np.round(moved, 2)} mm while the hand left")
-        if job.get("est", "truth") != "truth":                                # the socket alone on the bin floor, opening up: the pose the peg will be aimed at
-            measure(n, T_slot, q)
+        placed[shape] = measure(n, T_slot, q)                                 # the socket alone on the bin floor, opening up: the pose the peg is aimed at
+        if looks:
             looks[-1] = "after placing, " + looks[-1]
         out.extend("   " + x for x in phases + looks)
         looks.clear()
@@ -323,5 +475,7 @@ def run(bench, job):
                    f"(released 2 mm up), yaw {yaw_err:+.2f} deg, tilt {tilt:.2f} deg; in the hand after closing it sat {np.round(slip, 2)} mm off the plan")
         state["note"] = f"{shape}: |xy| {np.hypot(d[0], d[1]):.1f} mm, yaw {yaw_err:+.1f} deg"
         rviz_live.snapshot(bench, targets=state["targets"], note=state["note"])
+    if job.get("insert"):
+        out += insert_pegs(placed)
     drive(q_now(), {**RB.WORK, f1: -0.05, f2: 0.05}, 90)
     return "\n".join(out)
