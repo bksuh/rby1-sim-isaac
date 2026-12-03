@@ -161,8 +161,27 @@ class Kit:
         self.cu_ms.append(ms)
         return [{**q, **dict(zip(names_, row))} for row in P[::max(1, len(P) // 25)]] + [{**q, **dict(zip(names_, P[-1]))}]
 
+    def escape(self, q, up=0.06):
+        """Both hands straight up `up` metres, played without the collision check (to get out of a part's margin)."""
+        segs = {}
+        for s in ("left", "right"):
+            E = self.ik.ee_pose(s, q)
+            E2 = E.copy()
+            E2[2, 3] += up
+            pth = self.plan("straight", s, q, E, E2, 0.01)
+            if pth:
+                segs[s] = pth
+        if not segs:
+            return q
+        self.out.append("   (out of a part's margin: hands lifted)")
+        return self.play(q, self.plan("trajectory", q, segs, None, self.VMAX, 1.0 / 60, 0.4, False), {})
+
     def go(self, q, goal, extra, held=None):
         """Free-space move to joint values `goal` by a cuRobo path among the table, bin and parts, timed by our spline and checked again."""
+        import curobo_client
+        v = self.wait(curobo_client.valid, [q])
+        if v and not v[0]:                                             # starting inside a part's margin: lift both hands clear (unchecked) first
+            q = self.escape(q)
         wps = self.route(q, goal)
         if wps is None:
             return q, False
