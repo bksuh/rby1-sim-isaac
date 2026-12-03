@@ -149,8 +149,45 @@ def run(bench, job):
         return gap
 
     def obstacles(ignore=()):
-        """Every part where it lies now as an obstacle for the planner; `ignore`: the ones the next motions may touch."""
-        plan("set_obstacles", {m: true_T(m) for m in PARTS}, list(ignore))    # ponytail: truth poses; on the robot, the latest scan / looks
+        """Every part where it lies now as an obstacle for the planners (ours and cuRobo); `ignore`: the ones the next motions may touch."""
+        poses = {m: true_T(m) for m in PARTS}                              # ponytail: truth poses; on the robot, the latest scan / looks
+        plan("set_obstacles", poses, list(ignore))
+        show, labels = {}, {}                                              # RViz: every known part's 6D pose (axes + numbers)
+        for m, T_ in poses.items():
+            if abs(T_[0, 3]) > 1.5:                                         # parked off the table
+                continue
+            r_, p_, y_ = Rotation.from_matrix(T_[:3, :3]).as_euler("xyz", degrees=True)
+            show[f"{m}:pose"] = T_
+            labels[f"{m}:pose"] = f"{m}|({T_[0, 3] * 1000:.0f},{T_[1, 3] * 1000:.0f},{T_[2, 3] * 1000:.0f})mm|rpy({r_:.0f},{p_:.0f},{y_:.0f})"
+        rviz_live.write(est=show, labels=labels)
+        import curobo_client
+        curobo_client.scene(poses, list(ignore))
+
+    def go(q, goal, extra, held=None):
+        """Free-space move (approach, retreat, park) to the joint values `goal` by a cuRobo collision-free path among the table, bin and parts; the path
+        is then timed by our spline (speed limit) and checked again. Falls back to the old direct spline if cuRobo finds nothing."""
+        import curobo_client
+        t0 = time.time()
+        r = None
+        def work():
+            nonlocal r
+            r = curobo_client.plan_js(q, goal)
+        import threading
+        th = threading.Thread(target=work, daemon=True)
+        th.start()
+        while th.is_alive():                                               # the simulator keeps running while it plans
+            bench.advance(1)
+        if r is None:
+            out.append("   (cuRobo found no path: direct spline)")
+            sides_ = [s_ for s_ in ("left", "right") if any(k.startswith(s_ + "_arm") and abs(goal[k] - q.get(k, 0.0)) > 1e-4 for k in goal)]
+            return move(q, {s_: [{**q, **goal}] for s_ in sides_}, extra, held)
+        names_, dt_, P, ms = r
+        wps = [{**q, **dict(zip(names_, row))} for row in P[::max(1, len(P) // 25)]] + [{**q, **dict(zip(names_, P[-1]))}]
+        cu_ms.append(ms)
+        return move(q, {"left": wps, "right": wps}, extra, held)
+
+    cu_ms = []
+    blocked = []
 
     def true_T(n):
         return np.array(rviz_live.truth([n])[n])
@@ -184,32 +221,42 @@ def run(bench, job):
         if tr is not None:
             return play(q, tr, extra)
         hit = plan("last_hit")
-        if "obst_" in hit:                                                 # a part on the table in the way: over it, at a safe height, then on
+        if "obst_" in hit or "held_" in hit:                               # a part in the way: up, across high, down onto the same end
             via = {}
             for s_, w in segs.items():
                 A, B = ik.ee_pose(s_, q), ik.ee_pose(s_, w[-1])
                 pts, qq = [], dict(q)
                 for E in (A, B):
                     E = E.copy()
-                    E[2, 3] = max(E[2, 3], 1.0)
+                    E[2, 3] = max(E[2, 3], A[2, 3], B[2, 3], 1.02)
                     sol = ik.solve(s_, E, qq, margin=0.01, iters=400)
                     if sol is None:
                         break
                     qq = {**qq, **sol}
                     pts.append(qq)
-                via[s_] = pts + w if len(pts) == 2 else w
-            tr = plan("trajectory", q, via, held, 1.0, 1.0 / 60, tmin)
-            if tr is not None:
-                out.append(f"   (went over a part: {hit})")
-                return play(q, tr, extra)
+                via[s_] = pts + [w[-1]] if len(pts) == 2 else None
+            if all(v is not None for v in via.values()):
+                tr = plan("trajectory", q, via, held, 1.0, 1.0 / 60, tmin)
+                if tr is not None:
+                    out.append(f"   (went over a part: {hit})")
+                    return play(q, tr, extra)
+            out.append(f"   BLOCKED: {hit} (motion not executed)")         # never drive into a part
+            blocked.append(hit)
+            return q
         out.append(f"   (spline between checked waypoints touches: {hit}; played as the waypoints were checked)")
         return play(q, plan("trajectory", q, segs, held, 1.0, 1.0 / 60, tmin, False), extra)   # ponytail: the hulls are generous; denser waypoints if this shows up a lot
 
 
+    import curobo_client
+    importlib.reload(curobo_client)
+    curobo_client.start()
     # ---- one head scan at the start: drive to the scan posture, look, drive back
     est = {}
     notes["note"] = "scan"
-    q = drive(q_now(), {**RB.SCAN, **opened("left"), **opened("right")}, 150)
+    q = q_now()
+    obstacles([])                                                          # every part an obstacle from the first motion on
+    q = go(q, {k: v for k, v in RB.SCAN.items() if k.startswith(("left_arm", "right_arm", "torso"))}, {**opened("left"), **opened("right")})
+    q = drive(q, {**q, **{k: v for k, v in RB.SCAN.items() if k.startswith("head")}}, 40)
     settle(q)
     if stereo:
         import cv2
@@ -252,7 +299,7 @@ def run(bench, job):
         rviz_live.snapshot(bench, est=est_show, labels=labels, note=f"scan: {len(found)} parts")
         out.append(f"scan labels ({time.time() - t_lab:.1f} s): " + "; ".join(v.split("  ")[0] for v in labels.values()))
         for n in keep:                                                     # which scanned part is which: by shape fit (the truth only to name it in this bench)
-            sh, kind = n.split("_")
+            sh, kind = n.rsplit("_", 1)
             Tt = true_T(n)
             d = min((d for d in found if d["kind"] == kind), key=lambda d: np.linalg.norm(d["T"][:2, 3] - Tt[:2, 3]))
             sil = scan._full_silhouette(kind, d["T"], Ks, T_cam, small.shape[:2])
@@ -263,7 +310,8 @@ def run(bench, job):
             out.append(f"scan {n}: {lab} ({'sure' if sure else 'unsure'}), off the truth {np.round((T[:3, 3] - Tt[:3, 3]) * 1000, 2)} mm")
     else:
         est = {n: true_T(n) for n in keep}
-    q = drive(q, {**RB.WORK, **opened("left"), **opened("right")}, 120)
+    q = go(q, {k: v for k, v in RB.WORK.items() if k.startswith(("left_arm", "right_arm", "torso"))}, {**opened("left"), **opened("right")})
+    q = drive(q, {**q, **{k: v for k, v in RB.WORK.items() if k.startswith("head")}}, 40)
 
     def over(Ts, gap, turn):
         M = np.eye(4)
@@ -280,8 +328,9 @@ def run(bench, job):
         z = est[n][2, 2]
         return "up" if z > 0.9 else "down" if z < -0.9 else "side"
 
-    def turn_part(n, side, want):
-        """One 90 deg turn of part n at a free station by arm `side` (the other parked); est[n] measured again afterwards."""
+    def turn_part(n, side, want, stations=None, table=None):
+        """One 90 deg turn of part n at a free station by arm `side` (the other parked); est[n] measured again afterwards. stations / table: turn over
+        given spots (e.g. a bin slot, table = the bin floor) instead of the zone's empty cell."""
         nonlocal q
         kind = n.rsplit("_", 1)[1]
         others = {m: true_T(m) for m in PARTS if m != n}                    # ponytail: the truth tells where the other parts lie; on the robot: the scan
@@ -290,10 +339,12 @@ def run(bench, job):
         cells = [(xmin + 0.075 + 0.15 * (c // 3), ymin + 0.055 + 0.11 * (c % 3)) for c in range(6)]
         free = [c for c in cells if all(abs(T_[0, 3] - c[0]) > 0.06 or abs(T_[1, 3] - c[1]) > 0.045 for T_ in others.values())]
         free.sort(key=lambda c: np.hypot(*(np.array(c) - est[n][:2, 3])))
+        if stations is not None:
+            free = list(stations)
         obstacles([n])
         r = None
         for st in free:
-            r = plan("turn_plan", side, q, est[n], kind, st, want)
+            r = plan("turn_plan", side, q, est[n], kind, st, want, table if table is not None else TABLE)
             if r:
                 break
         if r is None:
@@ -304,8 +355,7 @@ def run(bench, job):
         notes["note"] = f"{side}: turn {n} -> {want} at station ({st[0]:.2f}, {st[1]:+.2f})"
         rviz_live.write(stations={"station": [st[0], st[1], TABLE]}, targets={f"{n}:turned": T_after})
         op, cl = opened(side), closed(side, grasp.WIDTH[kind][grasp.top_grasp(kind, est[n])[1]])
-        q = move(q, {other: [{**q, **PARK[other]}]}, {})
-        q = move(q, {side: [start]}, op)
+        q = go(q, {**PARK[other], **{k: v for k, v in start.items() if k.startswith(side + "_arm") or k.startswith("torso")}}, op)
         comp.clear()
         settle(q, rounds=3)
         q = move(q, {side: legs_[0]}, op, tmin=1.0)
@@ -324,11 +374,119 @@ def run(bench, job):
         pth = plan("straight", side, q, ik.ee_pose(side, q), E_up)
         if pth:
             q = move(q, {side: pth}, op, tmin=0.6)
-        q = move(q, {side: [{**q, **{k: RB.WORK[k] for k in ARM[side]}}], other: [{**q, **{k: RB.WORK[k] for k in ARM[other]}}]}, op)
+        obstacles([])
+        q = go(q, {k: RB.WORK[k] for k in ARM[side] + ARM[other]}, op)
         est[n] = true_T(n)                                                 # ponytail: the truth; a head look at the station on the robot
         got = rest_of(n)
         out.append(f"   {n}: turned at ({st[0]:.2f}, {st[1]:+.2f}) -> lies {got} (wanted {want})")
         return got == want
+
+    # ---- sockets only (job arg sockets=1): every socket but dual into the bin, opening up: the face-up ones first (two at once when possible), then the ones
+    # on a side (one turn), then the face-down ones (two turns). Pegs are not touched. Scored per socket against its slot (truth).
+    if job.get("sockets"):
+        import motion_client                                               # noqa: F811
+        SLOTS4 = [(0.665, 0.04), (0.665, -0.04), (0.665, 0.12), (0.665, -0.12)]
+        socks = [f"{sh}_socket" for sh in ("square", "round", "keyed", "d_flat")]
+        for n in socks:
+            est[n] = true_T(n)                                             # ponytail: truth poses; stereo scan next
+        used, placed_at, report = [], {}, {}
+
+        def place_phase(ph):
+            nonlocal q
+            starts = {s_: p_[0][0] for s_, n_, p_ in ph}
+            legs = {s_: p_[0][1] for s_, n_, p_ in ph}
+            op = {k: v for s_ in starts for k, v in opened(s_).items()}
+            cl = {k: v for s_ in starts for k, v in closed(s_, 0.084).items()}
+            notes["note"] = " + ".join(f"{s_}: {n_}" for s_, n_, _ in ph) + " -> bin"
+            obstacles([n_ for _, n_, _ in ph])
+            q = go(q, {k: v for s_ in starts for k, v in starts[s_].items() if k.startswith(s_ + "_arm") or k.startswith("torso")}, op)
+            comp.clear()
+            settle(q, rounds=3)
+            q = move(q, {s_: legs[s_][0] for s_ in legs}, op, tmin=1.0)
+            arrive(q, list(legs))
+            q = drive(q, {**q, **cl}, 25)
+            bench.advance(40)
+            boxes = {s_: p_[3] for s_, n_, p_ in ph}
+            q = move(q, {s_: legs[s_][1] for s_ in legs}, cl, boxes, tmin=0.8)
+            q = move(q, {s_: legs[s_][2] + legs[s_][3] for s_ in legs}, cl, boxes)
+            settle(q, rounds=4)
+            q = move(q, {s_: legs[s_][4] for s_ in legs}, cl, boxes, tmin=0.8)
+            bench.advance(15)
+            q = drive(q, {**q, **op}, 20)
+            bench.advance(20)
+            ups = {}
+            for s_, n_, p_ in ph:
+                E_up = ik.ee_pose(s_, q)
+                E_up[2, 3] += 0.10
+                pth = plan("straight", s_, q, ik.ee_pose(s_, q), E_up)
+                if pth:
+                    ups[s_] = pth
+                placed_at[n_] = p_[2]
+                used.append(tuple(p_[2][:2, 3].round(3)))
+            q = move(q, ups, op, tmin=0.6)
+            obstacles([])
+            q = go(q, {k: RB.WORK[k] for s_ in ARM for k in ARM[s_]}, op)
+            bench.advance(40)
+            for _, n_, p_ in ph:
+                Tt = true_T(n_)
+                est[n_] = Tt
+                d = np.hypot(*(Tt[:2, 3] - p_[2][:2, 3])) * 1000
+                ok = d < 10 and Tt[2, 2] > 0.95 and abs(Tt[2, 3] - skills.BIN_FLOOR) < 0.01
+                report[n_] = f"{'IN BIN' if ok else 'MISSED'} ({d:.1f} mm off its slot, up {Tt[2, 2]:+.2f})"
+                out.append(f"   {n_}: {report[n_]}")
+
+        def to_bin(names_):
+            """Plan (both at once if the planner finds it) and place."""
+            t0 = time.time()
+            phases = plan("schedule", "socket", q, est, None, names_, [tuple(SLOTS4[i]) for i in range(4) if tuple(np.round(SLOTS4[i], 3)) in used],
+                          True, tuple(n_.rsplit("_", 1)[0] for n_ in names_), SLOTS4)
+            out.append(f"   planned in {time.time() - t0:.1f} s: " + "; ".join(", ".join(f"{s_ or '-'} {n_}" for s_, n_, _ in ph) for ph in phases))
+            for ph in phases:
+                if any(s_ is None for s_, _, _ in ph):
+                    for _, n_, _ in ph:
+                        report[n_] = f"NO PLAN to a slot (at {np.round(est[n_][:3, 3], 3)})"
+                        out.append(f"   {n_}: {report[n_]}")
+                    continue
+                place_phase(ph)
+
+        up = [n for n in socks if rest_of(n) == "up"]
+        out.append(f"sockets: face-up {up}; side {[n for n in socks if rest_of(n) == 'side']}; down {[n for n in socks if rest_of(n) == 'down']}")
+        for i in range(0, len(up), 2):                                     # face-up first, in pairs
+            to_bin(up[i:i + 2])
+        for n in sorted([n for n in socks if n not in up], key=lambda n: rest_of(n) != "side"):
+            if rest_of(n) == "side":                                       # on a side: turned over a free bin slot and let go into it (one motion)
+                free_slots = [sl for sl in SLOTS4 if tuple(np.round(sl, 3)) not in used]
+                for arm in ("left", "right"):
+                    if turn_part(n, arm, "up", stations=free_slots, table=skills.BIN_FLOOR):
+                        Tt = true_T(n)
+                        sl = min(free_slots, key=lambda v: np.hypot(v[0] - Tt[0, 3], v[1] - Tt[1, 3]))
+                        d = np.hypot(sl[0] - Tt[0, 3], sl[1] - Tt[1, 3]) * 1000
+                        ok = d < 15 and Tt[2, 2] > 0.95 and abs(Tt[2, 3] - skills.BIN_FLOOR) < 0.01
+                        report[n] = f"{'IN BIN' if ok else 'MISSED'} (turned into the slot, {d:.1f} mm off it, up {Tt[2, 2]:+.2f})"
+                        out.append(f"   {n}: {report[n]}")
+                        used.append(tuple(np.round(sl, 3)))
+                        break
+                if n in report:
+                    continue
+            for _ in range(2):                                             # side -> up; down -> side -> up (at the zone's empty cell)
+                r_ = rest_of(n)
+                if r_ == "up":
+                    break
+                if not turn_part(n, "left", "up" if r_ == "side" else "side"):
+                    break
+            if rest_of(n) == "up":
+                to_bin([n])
+            else:
+                report[n] = f"NOT TURNED UP (lies {rest_of(n)})"
+                out.append(f"   {n}: {report[n]}")
+        n_in = sum(v.startswith("IN BIN") for v in report.values())
+        out.append(f"SOCKETS {n_in}/4 in the bin; " + "; ".join(f"{k}: {v}" for k, v in report.items()))
+        if cu_ms:
+            out.append(f"cuRobo: {len(cu_ms)} paths, {np.mean(cu_ms):.0f} ms on average; blocked motions {len(blocked)}")
+        out.append(f"robot time {(bench.ticks - t_start) / 120:.1f} s (sim), wall {time.time() - wall0:.0f} s")
+        notes["note"] = f"sockets {n_in}/4 in the bin"
+        rviz_live.snapshot(bench, note=notes["note"])
+        return "\n".join(out)
 
     for n in [f"{sh}_socket" for sh in SHAPES] + [f"{sh}_peg" for sh in SHAPES]:
         kind = n.rsplit("_", 1)[1]
@@ -367,7 +525,8 @@ def run(bench, job):
           legs = {s: p[0][1] for s, n, p in ph}
           op = {k: v for s in starts for k, v in opened(s).items()}
           cl = {k: v for s in starts for k, v in closed(s, 0.084).items()}
-          q = move(q, {s: [starts[s]] for s in starts}, op)
+          obstacles(todo)
+          q = go(q, {k: v for s in starts for k, v in starts[s].items() if k.startswith(s + "_arm") or k.startswith("torso")}, op)
           comp.clear()                                                       # the sag learned elsewhere does not hold here: learn it again over the part
           settle(q, rounds=3)
           q = move(q, {s: legs[s][0] for s in legs}, op, tmin=1.0)
@@ -399,7 +558,8 @@ def run(bench, job):
                   ups[s] = pth
               slot_of[n] = p[2]
           q = move(q, ups, op, tmin=0.6)
-          q = drive(q, {**q, **{k: RB.WORK[k] for s in ups for k in ARM[s]}}, 90)
+          obstacles([])
+          q = go(q, {k: RB.WORK[k] for s in ups for k in ARM[s]}, op)
       bench.advance(60)
       if stereo and slot_of:
           import cv2
@@ -423,7 +583,7 @@ def run(bench, job):
           rviz_live.cloud(depth, left, K, T_cam)
           m = cv2.erode(vision.masks(left)["socket"], np.ones((5, 5), np.uint8)) > 0
           for n, T_slot in slot_of.items():
-              sh = n.split("_")[0]
+              sh = n.rsplit("_", 1)[0]
               res = [r_ for H in ((np.eye(4), np.diag([-1.0, -1.0, 1.0, 1.0])) if sh == "keyed" else (np.eye(4),))
                      for r_ in [stereo6d.track(depth, m, K, T_cam, sh, "socket", T_slot @ H)] if r_[0] is not None]
               placed.pop(n, None)
@@ -464,7 +624,8 @@ def run(bench, job):
         legs = {s: p[0][1] for s, n, p in ph}
         op = {k: v for s in starts for k, v in opened(s).items()}
         cl = {k: v for s in starts for k, v in closed(s, 0.054).items()}
-        q = move(q, {s: [starts[s]] for s in starts}, op)
+        obstacles([f"{sh}_peg" for sh in SHAPES] + [f"{sh}_socket" for sh in SHAPES])
+        q = go(q, {k: v for s in starts for k, v in starts[s].items() if k.startswith(s + "_arm") or k.startswith("torso")}, op)
         comp.clear()                                                       # the sag learned elsewhere does not hold here: learn it again over the part
         settle(q, rounds=3)
         q = move(q, {s: legs[s][0] for s in legs}, op, tmin=1.0)
@@ -477,7 +638,7 @@ def run(bench, job):
         settle(q)
         tails = {}
         for s, n, p in ph:                                                 # the peg as it actually sits in the hand: the rest of the way planned again with it
-            sh = n.split("_")[0]
+            sh = n.rsplit("_", 1)[0]
             held = inv(ik.ee_pose(s, q_now())) @ true_T(n) if not stereo else p[1]           # ponytail: stereo keeps the planned grasp (a look at the held peg next)
             box = (held @ np.array([[1, 0, 0, 0], [0, 1, 0, 0], [0, 0, 1, 0.0255], [0, 0, 0, 1.0]]), (0.072, 0.054, 0.051))
             turns = plan("turns_of", sh, not stereo)                       # keyed: known key side -> one turn; a guess -> both
@@ -490,7 +651,7 @@ def run(bench, job):
         boxes = {s: pl[3] for s, pl in plans.items()}
         q = move(q, {s: pl[0][1][0] + pl[0][1][1] + pl[0][1][2] for s, pl in plans.items()}, cl, boxes)   # carry, turn, over the socket
         settle(q)
-        downs = {s: (tails[s][0], tails[s][0].split("_")[0], pl[1], pl[2], placed[f"{tails[s][0].split('_')[0]}_socket"]) for s, pl in plans.items()}
+        downs = {s: (tails[s][0], tails[s][0].rsplit("_", 1)[0], pl[1], pl[2], placed[tails[s][0].rsplit('_', 1)[0] + '_socket']) for s, pl in plans.items()}
         paths = {}
         for s, (n, sh, held, turn, Ts) in downs.items():
             pth = plan("straight", s, q, over(Ts, 0.045, turn) @ inv(held), over(Ts, 0.017, turn) @ inv(held), 0.001)
@@ -525,7 +686,8 @@ def run(bench, job):
                 ups[s] = pth
         if ups:
             q = move(q, ups, op, tmin=0.6)
-        q = drive(q, {**q, **{k: RB.WORK[k] for s in ups for k in ARM[s]}}, 90)
+        obstacles([])
+        q = go(q, {k: RB.WORK[k] for s in ups for k in ARM[s]}, op)
     bench.advance(120)
     seat = skills.SOCKET_DEPTH + skills.PLATE
     done = 0
@@ -534,6 +696,8 @@ def run(bench, job):
         ok = abs(rel[2, 3] - seat) < 0.003 and rel[2, 2] < -0.99
         done += ok
         out.append(f"{sh} SET: peg {rel[2, 3] * 1000:.1f} mm above the socket base (seated {seat * 1000:.0f}), axes {rel[2, 2]:+.3f} -> {'SEATED' if ok else 'not seated'}")
+    if cu_ms:
+        out.append(f"cuRobo: {len(cu_ms)} free-space paths, planning {np.mean(cu_ms):.0f} ms on average (max {max(cu_ms):.0f})")
     out.append(f"{done}/2 sets; robot time {(bench.ticks - t_start) / 120:.1f} s (sim), wall {time.time() - wall0:.0f} s, of which planning {plan_s:.1f} s")
     notes["note"] = f"{done}/2 sets"
     rviz_live.snapshot(bench, note=notes["note"])

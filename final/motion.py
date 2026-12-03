@@ -186,17 +186,28 @@ def turns_of(shape, key_known):
     return (0.0,) if key_known else (0.0, np.pi)
 
 
-def schedule(kind, q, est, placed=None, only=None, taken=(), key_known=False, shapes=("round", "keyed")):
+def schedule(kind, q, est, placed=None, only=None, taken=(), key_known=False, shapes=("round", "keyed"), slots=None):
     """Phases [[(side, part, plan)]] for the two target parts of `kind`: both at once (either assignment) if possible, else one after the other. Sockets go to
     the slot on their arm's side (the second one, alone, to the free slot); pegs onto their shape's socket in `placed`."""
+    taken = set(map(tuple, taken))
+    pool = [tuple(v) for v in (slots or (SLOT["left"], SLOT["right"]))]
+
+    def slot_for(side, extra=()):
+        """The free slot on this arm's side: the leftmost free one for the left arm, the rightmost for the right."""
+        free = [v for v in pool if v not in taken and v not in extra]
+        if not free:
+            return None
+        return max(free, key=lambda v: v[1]) if side == "left" else min(free, key=lambda v: v[1])
+
+    SLOTMAP = {s_: slot_for(s_) for s_ in ("left", "right")}
     if kind == "socket":
         items = [f"{sh}_socket" for sh in shapes if only is None or f"{sh}_socket" in only]
-        planner = lambda s, n, t, slot=None: socket_plan(s, q, est[n], slot or SLOT[s], t[0], t[1])     # noqa: E731
+        planner = lambda s, n, t, slot=None: socket_plan(s, q, est[n], slot or SLOTMAP[s], t[0], t[1])     # noqa: E731
     else:
         items = [f"{sh}_peg" for sh in shapes if f"{sh}_socket" in (placed or {})]
 
         def planner(s, n, t, slot=None):
-            sh = n.split("_")[0]
+            sh = n.rsplit("_", 1)[0]
             return peg_plan(s, q, est[n], placed[f"{sh}_socket"], t[0], turns_of(sh, key_known), t[1])
     def ends(s, n, slot=None):
         """Torso poses from which the hand reaches the part (pick) and its target (place), by end-pose IK only: cheap pruning before any path."""
@@ -212,14 +223,14 @@ def schedule(kind, q, est, placed=None, only=None, taken=(), key_known=False, sh
         for Tg in cands:
             held = inv(Tg) @ T0
             if kind == "socket":
-                sl = slot or SLOT[s]
+                sl = slot or SLOTMAP[s]
                 for yaw in (0.0, np.pi):
                     Ts = np.eye(4)
                     Ts[:3, :3] = Rotation.from_euler("z", yaw).as_matrix()
                     Ts[:3, 3] = [sl[0], sl[1], skills.BIN_FLOOR + 0.004]
                     goals.append(Ts @ inv(held))
             else:
-                sh = n.split("_")[0]
+                sh = n.rsplit("_", 1)[0]
                 for turn in turns_of(sh, key_known)[::2 if sh in ("round", "square") else 1]:
                     goals.append(over(placed[f"{sh}_socket"], 0.045, turn) @ inv(held))
         place = [t for t in TORSOS if any(ik.solve(s, E, _with_torso(q, t)) for E in goals)]
@@ -240,7 +251,7 @@ def schedule(kind, q, est, placed=None, only=None, taken=(), key_known=False, sh
         return ends_memo[k]
 
     import time
-    if len(items) == 2 and not taken:                                   # both at once: one torso pair that serves both arms, at most ~2 s of search
+    if len(items) == 2 and SLOTMAP["left"] != SLOTMAP["right"] and None not in SLOTMAP.values():   # both at once: one torso pair that serves both arms, at most ~2 s of search
         t0 = time.time()
         for sides in (("left", "right"), ("right", "left")):
             common = [t for t in pairs_of(sides[0], items[0]) if t in set(pairs_of(sides[1], items[1]))]
@@ -250,15 +261,17 @@ def schedule(kind, q, est, placed=None, only=None, taken=(), key_known=False, sh
                 plans = [cached(s, it, torso) for s, it in zip(sides, items)]
                 if all(plans) and pair_free(q, dict(zip(sides, plans))):
                     return [[(s, it, p) for s, it, p in zip(sides, items, plans)]]
-    phases, taken = [], set(map(tuple, taken))
+    phases = []
     for it in items:
         job = None
         for s in ("left", "right"):
             slot = None
             if kind == "socket":
-                slot = SLOT[s] if SLOT[s] not in taken else next(v for v in SLOT.values() if v not in taken)
-            for torso in pairs_of(s, it, slot if kind == "socket" and slot != SLOT[s] else None):
-                p = cached(s, it, torso, slot if kind == "socket" and slot != SLOT[s] else None)
+                slot = slot_for(s)
+                if slot is None:
+                    continue
+            for torso in pairs_of(s, it, slot):
+                p = cached(s, it, torso, slot)
                 if p:
                     job = (s, it, p)
                     taken.add(slot)

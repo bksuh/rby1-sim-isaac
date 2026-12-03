@@ -46,7 +46,8 @@ HELD = {s: {k: _box(f"held_{s}_{k}", sz, np.eye(4), EE_JOINT[s]) for k, sz in ((
 PARTS_ALL = ["d_flat", "dual", "keyed", "round", "square"]
 FAR = np.eye(4)
 FAR[:3, 3] = (5.0, 5.0, -5.0)
-OBST = {f"{sh}_{k}": _box(f"obst_{sh}_{k}", sz, FAR) for sh in PARTS_ALL
+MARGIN = 0.015                                                          # parts as obstacles are this much bigger on every side (the arms keep clear)
+OBST = {f"{sh}_{k}": _box(f"obst_{sh}_{k}", tuple(v + 2 * MARGIN for v in sz), FAR) for sh in PARTS_ALL
         for k, sz in (("socket", (0.084, 0.066, 0.039)), ("peg", (0.072, 0.054, 0.051)))}    # every part on the table / in the bin, as a box (set_obstacles)
 CENTRE = {"socket": 0.0195, "peg": 0.0255}                              # box centre above the part origin along its z
 

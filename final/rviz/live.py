@@ -85,6 +85,15 @@ class Live(Node):
                     pose_of(m, T)
                 arr.markers.append(m)
                 i += 1
+                if group == "est":                                          # its pose as a frame: x red, y green, z blue, 5 cm
+                    for ax, col in ((0, (1.0, 0.15, 0.15)), (1, (0.15, 1.0, 0.15)), (2, (0.2, 0.4, 1.0))):
+                        a_ = self.marker("est_axes", i, Marker.ARROW, col, 1.0)
+                        o = [T[0][3], T[1][3], T[2][3]]
+                        tip = [o[k] + 0.05 * T[k][ax] for k in range(3)]
+                        a_.points = [Point(x=float(o[0]), y=float(o[1]), z=float(o[2])), Point(x=float(tip[0]), y=float(tip[1]), z=float(tip[2]))]
+                        a_.scale.x, a_.scale.y, a_.scale.z = 0.004, 0.008, 0.01
+                        arr.markers.append(a_)
+                        i += 1
                 if group == "est" and name in labels:                       # what the scan made of it, over it
                     t = self.marker("est_label", i, Marker.TEXT_VIEW_FACING, (1.0, 1.0, 1.0) if not labels[name].startswith("unknown") else (1.0, 0.5, 0.2))
                     t.pose.position.x, t.pose.position.y, t.pose.position.z = T[0][3], T[1][3], T[2][3] + 0.09
