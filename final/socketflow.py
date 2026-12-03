@@ -62,7 +62,8 @@ def run(bench, job):
     TORSO_KEYS = ("torso_1", "torso_2", "torso_3")
     HOME_KEYS = kit.ARM["left"] + kit.ARM["right"] + list(TORSO_KEYS)   # home means the torso too (arm joints alone on a leaning torso hit the table parts)
     SLOTS = {sd: [tuple(skills.SLOTS[sd]), tuple(skills.SLOTS[sd + "2"])] for sd in ("left", "right")}   # each hand's two slots, the inner one first
-    GOAL = 4           # the same slots RViz draws as guides (skills.SLOTS)
+    GOAL = 4
+    HO_AXES = tuple(job.get("ho_axes", "yx"))                          # the pair A takes for a handover (B gets the other)           # the same slots RViz draws as guides (skills.SLOTS)
     used = []
 
     def free_of(sd):
@@ -218,7 +219,17 @@ def run(bench, job):
             skip |= {(axis, round(o_, 3)) for o_ in (0.0, 0.012, -0.012, 0.015, -0.015, 0.025, -0.025)}   # that whole pair
         return None
 
+    def other_home(qq, side):
+        """qq with the other arm holding its home hand pose (the world pose it has at home), whatever the torso: home joints on a leaning torso would
+        put that hand down into the table parts."""
+        o_ = "right" if side == "left" else "left"
+        E_o = ik.ee_pose(o_, {**qq, **{k: RB.WORK[k] for k in kit.ARM[o_] + list(TORSO_KEYS)}})
+        s_o = ik.solve(o_, E_o, {**qq, **{k: RB.WORK[k] for k in kit.ARM[o_]}}, iters=300)
+        return {**qq, **s_o} if s_o else qq
+
     # ---- set a held socket (opening up) in a free slot on this arm's side
+    SLOT_IK_F = pathlib.Path(__file__).with_name("canned") / "slot_ik.json"
+    SLOT_IK = json.loads(SLOT_IK_F.read_text()) if SLOT_IK_F.exists() else {}   # slot_ik_table.py: one solved pose per (hand, slot, yaw, closing axis)
     ROUTES_F = pathlib.Path(__file__).with_name("canned") / "place_routes.json"
     ROUTES = json.loads(ROUTES_F.read_text()) if ROUTES_F.exists() else {}     # routes that worked before: replayed, not planned again
 
@@ -227,7 +238,7 @@ def run(bench, job):
         if other_goal is None and not also_held:                       # the other hand goes home on the same move (as can_place assumed)
             other_goal = {k: RB.WORK[k] for k in kit.ARM["right" if side == "left" else "left"]}
         kit.obstacles([name, *also_held])                              # what the hands hold is not an obstacle
-        free = free_of(side) + free_of("right" if side == "left" else "left")   # own side first, else the other side
+        free = free_of(side)                                           # each hand its own two slots only (never across the body)
 
         yaws = (0.0, np.pi)                                            # the socket's long side (84 mm) always along base x: fingers fit whichever pair is held
         other = "right" if side == "left" else "left"
@@ -251,23 +262,38 @@ def run(bench, job):
                 if c and max(abs(c["start"][k] - q_s[k]) for k in c["start"]) < 0.1:
                     per.append((0.0, slot, yaw, T_slot, E_pl, key, None))
                     continue
-                sol = ik.solve(side, E_pl, {**q_s, **(other_goal or {})}, iters=400)   # local IK from where the arm is: same wrist branch, no swinging round
-                if sol is not None:
-                    q_pl = {**q_s, **(other_goal or {}), **sol}
-                if sol is None:                                        # the picking lean may not reach the bin: the home torso does (the arm still from where it is)
-                    seed_ = {**q_s, **(other_goal or {}), **{k: RB.WORK[k] for k in TORSO_KEYS}}
+                sol, tabled = None, False
+                for cl_ in ("x", "y"):                                 # the table's pose for this slot first: a solved pose a few mm away always converges
+                    t_ = SLOT_IK.get(f"{side}|{slot[0]:.3f},{slot[1]:.3f}|{yaw:.2f}|{cl_}")
+                    if t_ is None or sol is not None:
+                        continue
+                    seed_ = {**q_s, **(other_goal or {}), **t_}
                     sol = ik.solve(side, E_pl, seed_, iters=400)
                     if sol is not None:
-                        q_pl = {**seed_, **sol}
+                        q_pl, tabled = other_home({**seed_, **sol}, side), True
+                if sol is None:
+                    sol = ik.solve(side, E_pl, {**q_s, **(other_goal or {})}, iters=400)   # local IK from where the arm is: same wrist branch, no swinging round
+                    if sol is not None:
+                        q_pl = {**q_s, **(other_goal or {}), **sol}
+                home_arm = {k: RB.WORK[k] for k in kit.ARM[side]}
+                seeds_x = [{k: RB.WORK[k] for k in TORSO_KEYS}, {**home_arm, **{k: RB.WORK[k] for k in TORSO_KEYS}}] + \
+                          [{**home_arm, **{k: v for k, v in with_torso({}, t_).items()}} for t_ in TORSOS]   # upright torso first, then leaning (a handover is done upright: the bin needs a lean)
+                for seed_x in seeds_x:
+                    if sol is not None:
+                        break
+                    seed_ = {**q_s, **(other_goal or {}), **seed_x}
+                    sol = ik.solve(side, E_pl, seed_, iters=400)
+                    if sol is not None:
+                        q_pl = other_home({**seed_, **sol}, side)
                 if sol is None:
                     sol = kit.wait(curobo_client.ik, q_s, {f"ee_{side}": E_pl, f"ee_{other}": ik.ee_pose(other, {**q_s, **(other_goal or {})})})
                     if sol is None:
-                        out.append(f"      (slot {slot} yaw {np.degrees(yaw):.0f}: no IK)")
+                        out.append(f"      (slot {slot} yaw {np.degrees(yaw):.0f}: no IK; hand would be at {np.round(E_pl[:3, 3], 3)}, tool {np.round(-E_pl[:3, 2], 2)}, closing {np.round(E_pl[:3, 0], 2)})")
                         continue
                     q_pl = {**q_s, **{k: v for k, v in sol.items() if k in q}}   # other arm as IK solved it (torso may differ)
                 roll = f"{side}_arm_6"                                 # the wrist roll only spins the hand in place: allowed further than the arm joints
                 travel = max(abs(q_pl[k] - q_s[k]) * (0.6 if k == roll else 1.0) for k in moving)
-                if travel > (2.6 if slot not in SLOTS[side] else 2.0):  # a joint swinging > ~115 deg (150 for a slot on the far side): the arm going round
+                if travel > 2.0 and not tabled:                        # a joint swinging > ~115 deg: the arm going round (a table pose is a sane one, near home)
                     big = {k: round(float(np.degrees(q_pl[k] - q_s[k]))) for k in moving if abs(q_pl[k] - q_s[k]) > 1.0}
                     out.append(f"      (slot {slot} yaw {np.degrees(yaw):.0f}: IK needs a {np.degrees(travel):.0f} deg swing {big}, skipped)")
                     continue
@@ -439,7 +465,16 @@ def run(bench, job):
         best = None
         combos = [dict(zip(sides, ys)) for ys in ([(0.0,), (np.pi,)] if len(sides) == 1 else [(a_, b_) for a_ in (0.0, np.pi) for b_ in (0.0, np.pi)])]
         for yw in combos:
-            for base_ in (dict(q), {**q, **{k: RB.WORK[k] for k in TORSO_KEYS}}):   # local first (the picking lean, then the home torso), wrists the way they are
+            from_table = False
+            tab_both = dict(q)
+            for s_ in sides:
+                for cl_ in ("x", "y"):
+                    t_ = SLOT_IK.get(f"{s_}|{slot_of[s_][0]:.3f},{slot_of[s_][1]:.3f}|{yw[s_]:.2f}|{cl_}")
+                    if t_:
+                        tab_both.update({k: v for k, v in t_.items() if k in kit.ARM[s_]})
+                        tab_both.update({k: t_[k] for k in TORSO_KEYS})
+                        break
+            for base_ in (tab_both, dict(q), {**q, **{k: RB.WORK[k] for k in TORSO_KEYS}}):   # the table's poses first, then local (the picking lean, the home torso)
                 q_pl = dict(base_)
                 for side in sides:
                     sol = ik.solve(side, E_pls[(side, yw[side])], q_pl, iters=400)
@@ -449,6 +484,7 @@ def run(bench, job):
                 else:
                     sol = True
                 if sol is not None:
+                    from_table = base_ is tab_both
                     break
             if sol is None:                                            # one IK for both hands, torso free (the picking lean may not reach the bin)
                 sol = kit.wait(curobo_client.ik, q, {f"ee_{s_}": E_pls[(s_, yw[s_])] for s_ in sides}
@@ -457,7 +493,7 @@ def run(bench, job):
                     continue
                 q_pl = {**q, **{k: v for k, v in sol.items() if k in q}}
             travel = max(abs(q_pl[k] - q[k]) * (0.6 if k.endswith("arm_6") else 1.0) for k in HOME_KEYS)
-            if travel > 2.0:
+            if travel > 2.0 and not from_table:
                 continue
             ups = {}
             for side in sides:
@@ -561,6 +597,9 @@ def run(bench, job):
         E_aw = ik.ee_pose(A, q)
         E_aw[1, 3] += sy * 0.15
         held_b = inv(ik.ee_pose(B, kit.q_now())) @ kit.true_T(name)   # B's grip is known now: it turns the opening up on its way to the slot (place)
+        T_x = kit.true_T(name)
+        out.append(f"      [handover {A}->{B}: opening points {np.round(-T_x[:3, 2], 2)} (want {'-y' if A == 'left' else '+y'}), "
+                   f"B tool {np.round(ik.ee_pose(B, kit.q_now())[:3, 2], 2)}, socket in B: axis {np.round(held_b[:3, 2], 2)}]")
         Tn = kit.true_T(name)
         ctr = Tn[:3, 3] + Tn[:3, :3] @ np.array([0, 0, grasp.MID["socket"]])
         E_now = ik.ee_pose(B, q)
@@ -582,16 +621,17 @@ def run(bench, job):
         """With grasp `ch`, would `side` reach a free slot? (IK only)"""
         o_ = "right" if side == "left" else "left"
         held_ = inv(ch[2]) @ kit.true_T(name)                          # the socket in the hand as it will be held
-        for slot in free_of(side) + free_of(o_):
+        for slot in free_of(side):                                     # its own two slots only
             for yaw in (0.0, np.pi):
                 T_slot = np.eye(4)
                 T_slot[:3, :3] = R.from_euler("z", yaw).as_matrix()
                 T_slot[:3, 3] = [slot[0], slot[1], skills.BIN_FLOOR + RELEASE_UP]
                 E_pl = T_slot @ inv(held_)
-                for seed_ in (ch[4], {**ch[4], **{k: RB.WORK[k] for k in TORSO_KEYS}}, {**ch[4], **{k: RB.WORK[k] for k in kit.ARM[side] + list(TORSO_KEYS)}}):   # from the grasp, then from home (reaches every slot)
+                tab_ = [{**ch[4], **t_} for cl_ in ("x", "y") for t_ in [SLOT_IK.get(f"{side}|{slot[0]:.3f},{slot[1]:.3f}|{yaw:.2f}|{cl_}")] if t_]
+                for seed_ in tab_ + [ch[4], {**ch[4], **{k: RB.WORK[k] for k in TORSO_KEYS}}]:   # the table's solved poses first
                     if ik.solve(side, E_pl, seed_, iters=300) is not None:
                         return True
-        for slot in free_of(side) + free_of(o_):                       # last: the global IK, as placing itself does
+        for slot in free_of(side):                                     # last: the global IK, as placing itself does
             for yaw in (0.0, np.pi):
                 T_slot = np.eye(4)
                 T_slot[:3, :3] = R.from_euler("z", yaw).as_matrix()
@@ -663,7 +703,7 @@ def run(bench, job):
              if not (x_ > 0.55 and abs(y_) < 0.23) and all(np.linalg.norm(np.array([x_, y_]) - o_) > 0.12 for o_ in others)],
             key=lambda v_: np.linalg.norm(v_ - np.array([0.46, y_side])))[:8]   # where it lies, then free table spots on that hand's side (clear of the parts and the bin)
         plan_ = None
-        for want_up in (True, False):
+        for want_up in (True,):                                          # face-up only (face-down would need a handover; leave it if no hand can tip it face-up)
             for side in arms:
                 o_ = "right" if side == "left" else "left"
                 ch = grasp_plan(side, name, {**q, **{k: RB.WORK[k] for k in kit.ARM[o_]}}, quiet=True, axes=(ax,))
@@ -766,10 +806,14 @@ def run(bench, job):
             todo = [n for n in socks if n not in in_bin and n not in tried and rest_of(kit.true_T(n)) in ("side", "standing")]
             if halted or len(in_bin) >= GOAL or not todo or flips >= 6:
                 break
+            turned = False
             for n in todo:
                 flips += 1
                 if flip_drop(n):
+                    turned = True
                     break
+            if not turned:                                             # nothing could be turned over: the table is as it was, the same tries would fail again
+                break
             look("after turning one over")
             rest = {n: rest_of(kit.true_T(n)) for n in socks}
             out.append("after turning over: " + ", ".join(f"{n.rsplit('_', 1)[0]} {r}" for n, r in rest.items() if n not in in_bin))
@@ -840,10 +884,10 @@ def run(bench, job):
                 break
             T_rest_ = kit.true_T(n)
             A_ = "left" if free_of("right") else "right"               # B is the hand whose slots are still free; A gives
-            r = pick(A_, n, axes=("y", "x"))                          # A on the y pair, so B gets the x pair (fingers along the row in the bin)
+            r = pick(A_, n, axes=HO_AXES)                          # A on the y pair, so B gets the x pair (fingers along the row in the bin)
             if r is None and free_of(A_):                              # that hand cannot get at it: the other one gives, if the taker then still has a slot on its side
                 A_ = "right" if A_ == "left" else "left"
-                r = pick(A_, n, axes=("y", "x"))
+                r = pick(A_, n, axes=HO_AXES)
             if r is None:
                 continue
             B_ = "right" if A_ == "left" else "left"

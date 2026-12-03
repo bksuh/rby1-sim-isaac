@@ -26,7 +26,7 @@ TABLE = 0.780
 BIN_C, BIN_S = (0.705, 0.0), (0.220, 0.360)
 SIZE = {"socket": (0.084, 0.066, 0.039), "peg": (0.072, 0.054, 0.051)}
 CENTRE = {"socket": 0.0195, "peg": 0.0255}
-MARGIN = 0.015
+MARGIN = 0.005                                                  # cuRobo plans 5 mm clear of the parts (its own activation distance adds more); our checker re-checks every path at 15 mm, then 5 mm
 LOCK = ["right_wheel", "left_wheel", "torso_0", "torso_4", "torso_5", "head_0", "head_1",
         "gripper_finger_r1", "gripper_finger_r2", "gripper_finger_l1", "gripper_finger_l2"]
 

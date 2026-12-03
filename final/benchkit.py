@@ -135,6 +135,14 @@ class Kit:
         if tr is not None:
             return self.play(q, tr, extra)
         hit = self.plan("last_hit")
+        if ("obst_" in hit or "held_" in hit) and not self.plan("get_tight"):   # inside a part's 15 mm margin: clear by 5 mm (no real touch)? then go
+            self.plan("set_tight", True)
+            tr = self.plan("trajectory", q, segs, held, self.VMAX, 1.0 / 60, tmin)
+            self.plan("set_tight", False)
+            if tr is not None:
+                self.out.append(f"   (inside the 15 mm margin of a part but clear by 5 mm: went on) [{self.note}]")
+                return self.play(q, tr, extra)
+            hit = self.plan("last_hit")
         if "obst_" in hit or "held_" in hit:
             self.out.append(f"   BLOCKED [{self.note}]: {hit}")
             self.blocked.append(hit)
@@ -159,7 +167,7 @@ class Kit:
             return None
         names_, dt_, P, ms = r
         self.cu_ms.append(ms)
-        return [{**q, **dict(zip(names_, row))} for row in P[::max(1, len(P) // 25)]] + [{**q, **dict(zip(names_, P[-1]))}]
+        return [{**q, **dict(zip(names_, row))} for row in P[::max(1, len(P) // 60)]] + [{**q, **dict(zip(names_, P[-1]))}]   # dense: the spline stays on the planned path
 
     def escape(self, q, up=0.06):
         """Both hands straight up `up` metres, played without the collision check (to get out of a part's margin)."""
@@ -176,17 +184,55 @@ class Kit:
         self.out.append("   (out of a part's margin: hands lifted)")
         return self.play(q, self.plan("trajectory", q, segs, None, self.VMAX, 1.0 / 60, 0.4, False), {})
 
-    def go(self, q, goal, extra, held=None):
-        """Free-space move to joint values `goal` by a cuRobo path among the table, bin and parts, timed by our spline and checked again."""
+    def traj(self, q, goal):
+        """cuRobo's own time-parameterised joint trajectory q -> goal resampled at the play rate (1/60 s), or None. Two tries (the planner is randomised)."""
         import curobo_client
+        r = self.wait(curobo_client.plan_js, q, goal) or self.wait(curobo_client.plan_js, q, goal)
+        if r is None:
+            v = self.wait(curobo_client.valid, [q, {**q, **goal}])
+            hit = ("" if v and v[1] else f", our checker at the goal: {self.plan('hits', {**q, **goal})}") + ("" if v and v[0] else f", at the start: {self.plan('hits', q)}")
+            self.out.append(f"   (cuRobo found no path [{self.note}]: start {'free' if v and v[0] else 'IN COLLISION'}, goal {'free' if v and v[1] else 'IN COLLISION'}{hit})")
+            return None
+        names_, dt_, P, ms = r
+        self.cu_ms.append(ms)
+        P = np.asarray(P, float)
+        t_src = np.arange(len(P)) * float(dt_)
+        t_new = np.arange(0.0, t_src[-1] + 1e-9, 1.0 / 60)
+        cols = np.stack([np.interp(t_new, t_src, P[:, j]) for j in range(P.shape[1])], 1)
+        return [{**q, **dict(zip(names_, row))} for row in cols] + [{**q, **dict(zip(names_, P[-1]))}]
+
+    def go(self, q, goal, extra, held=None):
+        """Free-space move to joint values `goal` along cuRobo's own trajectory (played as planned, no re-splining), checked again by our checker
+        (a part's 15 mm margin re-checked at 5 mm); by way of home when there is no direct path; out of a part's margin first if it starts inside one."""
+        import curobo_client
+        import robot as RB_
         v = self.wait(curobo_client.valid, [q])
-        if v and not v[0]:                                             # starting inside a part's margin: lift both hands clear (unchecked) first
+        if v and not v[0]:
             q = self.escape(q)
-        wps = self.route(q, goal)
-        if wps is None:
+        smp = self.traj(q, goal)
+        if smp is None:
+            home = {k: RB_.WORK[k] for k in goal if k in RB_.WORK}
+            if max(abs(q[k] - home[k]) for k in home) > 0.05:
+                s1 = self.traj(q, home)
+                s2 = self.traj({**q, **home}, goal) if s1 else None
+                if s1 and s2:
+                    self.out.append("   (no direct path: went by way of home)")
+                    smp = s1 + s2
+        if smp is None:
             return q, False
-        q2 = self.move(q, {"left": wps, "right": wps}, extra, held)
-        return q2, q2 is not q
+        ok = self.plan("check", smp, held)
+        if not ok and not self.plan("get_tight"):
+            self.plan("set_tight", True)
+            ok = self.plan("check", smp, held)
+            self.plan("set_tight", False)
+            if ok:
+                self.out.append(f"   (inside the 15 mm margin of a part but clear by 5 mm: went on) [{self.note}]")
+        if not ok:
+            hit = self.plan("last_hit")
+            self.out.append(f"   BLOCKED [{self.note}]: {hit}")
+            self.blocked.append(hit)
+            return q, False
+        return self.play(q, smp, extra), True
 
     def go_pose(self, q, side, E, extra, held=None):
         """Move one hand to pose E (the other hand kept where it is) by a cuRobo path: global IK for both hands, then a joint-space path."""

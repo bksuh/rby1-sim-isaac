@@ -49,6 +49,20 @@ def set_tight(on):
     return collide.set_tight(on)
 
 
+def get_tight():
+    return collide._TIGHT[0]
+
+
+def check(samples, held=None):
+    """Every sample of a given joint trajectory collision checked (this call's ignore list); False and LAST_HIT set at the first hit."""
+    for i, smp in enumerate(samples):
+        h = collide.hits(smp, held, first=True, ignore=set(IGNORE))
+        if h:
+            LAST_HIT[:] = [f"sample {i}/{len(samples)}: {h[0]}"]
+            return False
+    return True
+
+
 def set_ignore(ignore=()):
     IGNORE.clear()
     IGNORE.update(ignore)
