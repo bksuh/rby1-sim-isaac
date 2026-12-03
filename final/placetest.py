@@ -12,10 +12,13 @@ def run(bench, job):
     import dev_run
     import grasp
     import ik
+    import kin
     import robot as RB
     import rviz_live
     import skills
-    for m in (grasp, skills, rviz_live):
+    import stereo6d
+    import stereo_view
+    for m in (grasp, skills, rviz_live, stereo6d, stereo_view):
         importlib.reload(m)
     from isaacsim.core.prims import RigidPrim
     from layout import PARTS, TABLE, body_corners
@@ -133,8 +136,51 @@ def run(bench, job):
             path.append(q)
         return path
 
-    def measure(n):
-        return true_T(n)                                                  # ponytail: truth; the stereo look of the held socket comes next
+    looks = []
+
+    def aim_head(target, q):
+        """head_0 / head_1 that point the head pair's centre line at `target` (grid search; the torso as in q)."""
+        lo = dict(zip(names, bench.low))
+        hi = dict(zip(names, bench.high))
+        best = None
+        for h0 in np.linspace(max(-0.9, lo["head_0"]), min(0.9, hi["head_0"]), 37):
+            for h1 in np.linspace(max(-0.3, lo["head_1"]), min(1.4, hi["head_1"]), 35):
+                qq = {**q, "head_0": h0, "head_1": h1}
+                Tl, Tr = kin.camera_pose("head", qq), kin.camera_pose("head_r", qq)
+                c = (Tl[:3, 3] + Tr[:3, 3]) / 2
+                v = target - c
+                score = Tl[:3, 2] @ (v / np.linalg.norm(v))
+                if best is None or score > best[0]:
+                    best = (score, h0, h1)
+        return {"head_0": best[1], "head_1": best[2]}
+
+    def measure(n, T_pred, q):
+        """The socket's pose: the truth (est=truth) or a head stereo look (FoundationStereo + CAD ICP from T_pred); the truth only scores the look."""
+        if job.get("est", "truth") == "truth":
+            return true_T(n)
+        import cv2
+        import stereo6d
+        import stereo_client
+        import vision
+        from rig import STEREO
+        q = drive(q, {**q, **aim_head(T_pred[:3, 3] + T_pred[:3, :3] @ np.array([0, 0, 0.02]), q)}, 40)
+        bench.advance(20)
+        for _ in range(6):
+            bench.world.render()
+        left, right = (np.ascontiguousarray(bench.cameras[k].get_rgba()[:, :, :3]) for k in ("head", "head_r"))
+        K = np.asarray(bench.cameras["head"].get_intrinsics_matrix(), float)
+        T_cam = kin.camera_pose("head", q_now())
+        depth = stereo_client.depth(left, right, K, STEREO["head"])
+        m = cv2.erode(vision.masks(left)["socket"], np.ones((5, 5), np.uint8)) > 0
+        T, rms, npts = stereo6d.track(depth, m, K, T_cam, n.split("_")[0], "socket", T_pred)
+        Tt = true_T(n)
+        if T is None:
+            looks.append(f"stereo look: only {npts} points, kept the prediction")
+            return T_pred
+        e = (T[:3, 3] - Tt[:3, 3]) * 1000
+        looks.append(f"stereo look: {npts} pts, rms {rms * 1000:.2f} mm, off the truth {np.round(e, 2)} mm / "
+                     f"{np.degrees(np.arccos(np.clip((np.trace(T[:3, :3].T @ Tt[:3, :3]) - 1) / 2, -1, 1))):.2f} deg")
+        return T
 
     def follow(q, path, op_cl, ticks_per=6):
         for qq in path:
@@ -210,7 +256,7 @@ def run(bench, job):
         note("lifted")
         # re-aim with the socket as it actually sits in the hand (here the truth; on the robot a stereo look), then carry, hover 1 cm up, correct once more, set down
         E_now = ik.ee_pose("left", q_now())
-        held_m = inv(E_now) @ measure(n)
+        held_m = inv(E_now) @ (true_T(n) if job.get("est", "truth") == "truth" else E_now @ held)   # stereo: the planned grasp (a held socket shows one face)
         E_place = T_slot @ inv(held_m)
         E_pre = E_place.copy()
         E_pre[2, 3] = E_now[2, 3]
@@ -221,9 +267,13 @@ def run(bench, job):
         q = follow(q, ik_path(line(E_pre, E_hover), q), cl, 10)
         resid = settle(q)
         phases.append(f"hover: joints within {np.degrees(resid):.2f} deg of the command after the sag loop")
-        Tm = measure(n)
+        Tm = measure(n, ik.ee_pose("left", q_now()) @ held_m, q)
+        resid = settle(q)
         err = T_slot[:3, 3] - Tm[:3, 3]
         dyaw = np.arctan2(Tm[:3, 0] @ T_slot[:3, 1] - Tm[:3, 1] @ T_slot[:3, 0], Tm[:3, 0] @ T_slot[:3, 0] + Tm[:3, 1] @ T_slot[:3, 1])
+        if np.hypot(err[0], err[1]) > 0.006 or abs(dyaw) > np.radians(3):                # a correction this big is the look's error, not the hand's
+            phases.append(f"hover look ignored (asked {np.round(err[:2] * 1000, 1)} mm, {np.degrees(dyaw):+.1f} deg)")
+            err[:2], dyaw = 0.0, 0.0
         E_now = ik.ee_pose("left", q)                                         # the commanded pose (the loop made the measured one match it)
         Rz = Rotation.from_euler("z", dyaw).as_matrix()
         E_fix = E_now.copy()                                                  # turn about the socket's own vertical axis, shift by the xy error, then down
@@ -259,7 +309,11 @@ def run(bench, job):
         bench.advance(120)
         moved = (true_T(n)[:3, 3] - T_rel[:3, 3]) * 1000
         phases.append(f"hand away: socket moved {np.round(moved, 2)} mm while the hand left")
-        out.extend("   " + x for x in phases)
+        if job.get("est", "truth") != "truth":                                # the socket alone on the bin floor, opening up: the pose the peg will be aimed at
+            measure(n, T_slot, q)
+            looks[-1] = "after placing, " + looks[-1]
+        out.extend("   " + x for x in phases + looks)
+        looks.clear()
         Tt = true_T(n)
         d = (Tt[:3, 3] - T_slot[:3, 3]) * 1000
         yaw_err = np.degrees(np.arctan2(T_slot[:3, 0] @ Tt[:3, 1] - T_slot[:3, 1] @ Tt[:3, 0], T_slot[:3, 0] @ Tt[:3, 0] + T_slot[:3, 1] @ Tt[:3, 1]))

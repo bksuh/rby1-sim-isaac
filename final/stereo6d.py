@@ -137,6 +137,20 @@ def fit(depth, K, T_cam, mask, shape_name, kind, T0):
     return best[1], best[2], costs, bool(second - best[0] > SURE_GAP)
 
 
+def track(depth, mask, K, T_cam, shape_name, kind, T_pred, near=0.015):
+    """A part whose pose is known to a centimetre (held: the hand's pose times the grasp): ICP from T_pred on the masked points within `near` of the model there
+    (keeps out the fingers' and other parts' points). (T, trimmed mean residual [m], points used); (None, inf, n) with too few points."""
+    pts = cloud(depth, K, T_cam, mask)
+    _, _, tree = model(shape_name, kind)
+    A = np.linalg.inv(T_pred)
+    d, _ = tree.query(pts @ A[:3, :3].T + A[:3, 3])
+    pts = pts[d < near]
+    if len(pts) < 200:
+        return None, np.inf, len(pts)
+    T, rms = icp(pts, shape_name, kind, T_pred)
+    return T, rms, len(pts)
+
+
 def fit_any(depth, K, T_cam, mask, kind, T0, shapes=shape.SHAPES):
     """Shape too: fit() for every candidate CAD; (shape, T, label, sure, {shape: best cost}); sure needs both the shape and its turn to stand out."""
     res = {s_: fit(depth, K, T_cam, mask, s_, kind, T0) for s_ in shapes}
