@@ -138,7 +138,7 @@ def run(bench, job):
     def place(side, name, width, held, other_goal=None):
         nonlocal q
         kit.obstacles([name])
-        free = [sl for sl in SLOTS[side] if sl not in used]
+        free = [sl for sl in SLOTS[side] + SLOTS["right" if side == "left" else "left"] if sl not in used]   # own side first, else the other slot
 
         yaws = (0.0, np.pi)                                            # the socket's long side (84 mm) always along base x: fingers fit whichever pair is held
         for slot, yaw in [(sl, y_) for sl in free for y_ in yaws]:
@@ -148,19 +148,36 @@ def run(bench, job):
             E_pl = T_slot @ inv(held)
             E_pp = E_pl.copy()
             E_pp[2, 3] += 0.10
-            E_hi = E_pp.copy()
-            E_hi[2, 3] = max(E_pp[2, 3], ik.ee_pose(side, q)[2, 3])
+            other = "right" if side == "left" else "left"
+            sol = kit.wait(curobo_client.ik, q, {f"ee_{side}": E_pl, f"ee_{other}": ik.ee_pose(other, q)})
+            if sol is None:
+                continue
+            q_pl = {**q, **{k: v for k, v in sol.items() if k in q}}
+            up = kit.plan("straight", side, q_pl, E_pl, E_pp, 0.01)    # the vertical descent, worked out before moving (never let go in the air)
+            if up is None:
+                continue
             kit.note = f"{side}: {name} to slot {slot}"
-            q2, ok = kit.go_pose(q, side, E_hi, kit.closed(side, width))
+            keys = kit.ARM["left"] + kit.ARM["right"] + list(TORSO_KEYS)
+            q2, ok = kit.go(q, {k: up[-1][k] for k in keys}, kit.closed(side, width))
             if not ok:
                 continue
-            q2, ok = kit.go_pose(q2, side, E_pp, kit.closed(side, width))
             q = q2
-            if not ok:
+            q = kit.move(q, {side: up[::-1][1:] + [q_pl]}, kit.closed(side, width), None, 0.8)
+            if np.linalg.norm(ik.ee_pose(side, q)[:3, 3] - E_pl[:3, 3]) > 0.01:
+                out.append(f"   {name}: descent into slot {slot} blocked, trying the next")
                 continue
-            kit.settle(q, rounds=3)
-            q, ok = kit.straight(q, side, ik.ee_pose(side, q), E_pl, kit.closed(side, width), tmin=0.8)
+            kit.arrive(q, [side], rounds=3)
+            off = np.linalg.norm(ik.ee_pose(side, kit.q_now())[:3, 3] - E_pl[:3, 3])
+            if off > 0.008:                                            # the real hand did not get there (pushed or stopped): lift back, never let go off the slot
+                out.append(f"   {name}: hand stopped {off * 1000:.0f} mm short of slot {slot} "
+                           f"({np.round((ik.ee_pose(side, kit.q_now())[:3, 3] - E_pl[:3, 3]) * 1000, 0)} mm, socket {np.round((kit.true_T(name)[:3, 3] - T_slot[:3, 3]) * 1000, 0)}), lifting back")
+                q = kit.move(q, {side: up[1:]}, kit.closed(side, width), None, 0.8)
+                continue
+            ok = True
             bench.advance(15)
+            T0 = kit.true_T(name)
+            dbg = (f"down ok {ok}, hand {np.round((ik.ee_pose(side, kit.q_now())[:3, 3] - E_pl[:3, 3]) * 1000, 1)} mm off, "
+                   f"socket before release {np.round((T0[:3, 3] - T_slot[:3, 3]) * 1000, 1)} mm, yaw {np.degrees(yaw):.0f}")
             q = kit.drive(q, {**q, **ajar(side, width, 0.006)}, 20)
             bench.advance(30)
             E_u = ik.ee_pose(side, q)
@@ -173,6 +190,7 @@ def run(bench, job):
             d = np.hypot(*(Tt[:2, 3] - T_slot[:2, 3])) * 1000
             ok = d < 10 and Tt[2, 2] > 0.95 and abs(Tt[2, 3] - skills.BIN_FLOOR) < 0.01
             out.append(f"   {name}: {'IN BIN' if ok else 'MISSED'} ({d:.1f} mm off slot {slot}, axis z {Tt[2, 2]:+.2f})")
+            out.append(f"      [{dbg}; after {np.round((Tt[:3, 3] - T_slot[:3, 3]) * 1000, 1)} mm]")
             return ok
         out.append(f"   {name}: no way into a free {side} slot")
         return False
@@ -196,7 +214,7 @@ def run(bench, job):
             out.append(f"   {name}: A has no IK at the handover pose")
             return None
         kit.obstacles([name])
-        E_Bw = grasp._ee(np.array([0, 0, 1.0]), np.array([0, 1.0, 0]), H, 0.08)
+        E_Bw = grasp._ee(np.array([0, 0, 1.0]), np.array([0, 1.0, 0]), H, 0.16)        # B waits well back so A can turn the socket freely
         sBw = ik.solve(B, E_Bw, {**q, **torso, **sA}, iters=400)
         goal = {**torso, **{k: sA[k] for k in kit.ARM[A]}}
         if sBw:
@@ -206,24 +224,19 @@ def run(bench, job):
         if not ok:
             out.append(f"   {name}: no path to the handover pose")
             return None
-        kit.settle(q, rounds=3)
         Tn = kit.true_T(name)
         ctr = Tn[:3, 3] + Tn[:3, :3] @ np.array([0, 0, grasp.MID["socket"]])
         E_B = grasp._ee(np.array([0, 0, 1.0]), np.array([0, 1.0, 0]), ctr, 0.0)
-        E_Bp = grasp._ee(np.array([0, 0, 1.0]), np.array([0, 1.0, 0]), ctr, 0.08)
-        sBp = ik.solve(B, E_Bp, q, iters=400)
-        if sBp is None:
-            out.append(f"   {name}: B has no IK beside it")
+        q, ok = kit.straight(q, B, ik.ee_pose(B, q), E_B, {**kit.closed(A, width_a), **kit.opened(B)}, tmin=0.9)   # straight in from the wait pose, no stop
+        if not ok:
+            out.append(f"   {name}: B could not come in onto the socket")
             return None
-        q, ok = kit.go(q, {k: sBp[k] for k in kit.ARM[B]}, {**kit.closed(A, width_a), **kit.opened(B)})
-        q, ok = kit.straight(q, B, ik.ee_pose(B, q), E_B, {**kit.closed(A, width_a), **kit.opened(B)}, tmin=1.0)
-        kit.arrive(q, [B])
-        q = kit.drive(q, {**q, **kit.closed(B, w_b)}, 25)
-        bench.advance(30)
-        q = kit.drive(q, {**q, **kit.opened(A)}, 20)
-        bench.advance(30)
+        kit.arrive(q, [B], rounds=3)
+        q = kit.drive(q, {**q, **kit.closed(B, w_b)}, 20)
+        bench.advance(8)
+        q = kit.drive(q, {**q, **kit.opened(A)}, 15)
         E_aw = ik.ee_pose(A, q)
-        E_aw[1, 3] += 0.10
+        E_aw[1, 3] += 0.15
         Tn = kit.true_T(name)
         ctr = Tn[:3, 3] + Tn[:3, :3] @ np.array([0, 0, grasp.MID["socket"]])
         E_now = ik.ee_pose(B, q)
@@ -237,8 +250,6 @@ def run(bench, job):
         q = kit.move(q, {s_: p_ for s_, p_ in ((A, pa), (B, pb)) if p_}, {**kit.opened(A), **kit.closed(B, w_b)}, None, 1.2)
         if pb is None:
             q, ok = kit.go_pose(q, B, E_pitch, kit.closed(B, w_b))
-        kit.settle(q, rounds=2)
-        q, ok = kit.go(q, {k: RB.WORK[k] for k in kit.ARM[A]}, {**kit.opened(A), **kit.closed(B, w_b)})
         Tn = kit.true_T(name)
         if Tn[2, 2] < 0.8:                                             # a few degrees off is fine: it settles on the bin floor
             out.append(f"   {name}: after the handover the opening is not up (axis z {Tn[2, 2]:+.2f})")
@@ -253,8 +264,12 @@ def run(bench, job):
     for n in [n for n in socks if rest[n] == "up"]:                    # 1. face-up: straight in, left arm
         if len(in_bin) >= 2:
             break
-        r = pick("left", n)
-        if r and place("left", n, r[1], r[2]):
+        arm = "left" if SLOTS["left"][0] not in used else "right"     # the arm on the free slot's side, never across the body
+        r = pick(arm, n)
+        if r is None and arm == "right":                               # the right hand cannot get at it: the left one takes it across
+            arm = "left"
+            r = pick(arm, n)
+        if r and place(arm, n, r[1], r[2]):
             in_bin.append(n)
         q, _ = kit.go(q, {k: RB.WORK[k] for k in kit.ARM["left"] + kit.ARM["right"]}, {**kit.opened("left"), **kit.opened("right")})
     for n in [n for n in socks if rest[n] == "down"]:                  # 2. not enough: face-down by the frontal handover
