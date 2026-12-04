@@ -29,7 +29,7 @@ def run(bench, job):
             f"within 1 m (table + parts): median {np.median(e2):.2f} mm, 90% {np.percentile(e2, 90):.2f} mm, 99% {np.percentile(e2, 99):.1f} mm  -> {out}")
 
 
-def capture(bench, q_set=None):
+def capture(bench, q_set=None, cam="head"):
     """The head pair rendered, the robot first set (not driven) to q_set if given (None: as it stands): (left, right, ground-truth depth, K, T_cam of the left eye)."""
     import kin
     names = list(bench.names)
@@ -38,7 +38,7 @@ def capture(bench, q_set=None):
         bench.arm.set_joint_positions(full)
         bench.arm.set_joint_position_targets(full)
         bench.arm.set_joint_velocities(np.zeros_like(full))
-    cams = [bench.cameras[k] for k in ("head", "head_r")]
+    cams = [bench.cameras[k] for k in (cam, cam + "_r")]
     for c in cams:
         c.add_distance_to_image_plane_to_frame()
     bench.advance(30)
@@ -57,4 +57,4 @@ def capture(bench, q_set=None):
     left, right = (np.ascontiguousarray(c.get_rgba()[:, :, :3]) for c in cams)
     gt = np.asarray(cams[0].get_depth(), np.float32)                     # read off the annotator now (get_current_frame() held a stale frame)
     K = np.asarray(cams[0].get_intrinsics_matrix(), float)
-    return left, right, gt, K, kin.camera_pose("head", q)
+    return left, right, gt, K, kin.camera_pose(cam, q)

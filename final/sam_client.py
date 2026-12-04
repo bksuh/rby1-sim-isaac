@@ -85,13 +85,13 @@ def parts(rgb, min_area=150):
     return keep
 
 
-def classify(crops):
-    """part_net on crops (list of 128 x 128 x 3 uint8, part_net.crop): [{"probs", "axis" (camera frame)}]."""
+def classify(crops, model="part"):
+    """part_net on crops (list of 128 x 128 x 3 uint8, part_net.crop): [{"probs", "axis" (camera frame)}]. model "held": the held-peg view's net."""
     if not crops:
         return []
     if _conn is None:
         instances(np.zeros((8, 8, 3), np.uint8), prompts=())          # connect (starting the server if needed)
-    _conn.send_bytes(json.dumps({"op": "classify", "n": len(crops)}).encode())
+    _conn.send_bytes(json.dumps({"op": "classify", "n": len(crops), "model": model}).encode())
     _conn.send_bytes(np.ascontiguousarray(np.stack(crops), np.uint8).tobytes())
     return json.loads(_conn.recv_bytes())
 

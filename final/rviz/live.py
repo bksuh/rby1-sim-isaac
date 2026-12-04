@@ -8,7 +8,7 @@ import rclpy
 from geometry_msgs.msg import Point
 from rclpy.node import Node
 from rclpy.qos import DurabilityPolicy, QoSProfile
-from sensor_msgs.msg import JointState, PointCloud2, PointField
+from sensor_msgs.msg import Image, JointState, PointCloud2, PointField
 from std_msgs.msg import Header
 from visualization_msgs.msg import Marker, MarkerArray
 
@@ -33,6 +33,8 @@ class Live(Node):
         self.mk = self.create_publisher(MarkerArray, "live_markers", QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL))
         self.stamp, self.data = None, {}
         self.cloud_pub = self.create_publisher(PointCloud2, "stereo_cloud", QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL))
+        self.img_pub = self.create_publisher(Image, "head_cam/image", QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL))
+        self.img_stamp = None
         self.cloud_stamp = None
         self.create_timer(0.1, self.tick)
 
@@ -162,6 +164,17 @@ class Live(Node):
                 fields = [PointField(name=n, offset=4 * i, datatype=PointField.FLOAT32, count=1) for i, n in enumerate(("x", "y", "z", "rgb"))]
                 self.cloud_pub.publish(PointCloud2(header=Header(frame_id="base", stamp=self.get_clock().now().to_msg()), height=1, width=len(pts), fields=fields,
                                                    is_bigendian=False, point_step=16, row_step=16 * len(pts), data=pts.astype(np.float32).tobytes(), is_dense=True))
+        except (OSError, ValueError):
+            pass
+        ipath = os.path.join(os.path.dirname(PATH), "head.npy")         # the head camera image of the last look, estimates drawn on it
+        try:
+            st = os.stat(ipath).st_mtime
+            if st != self.img_stamp:
+                import numpy as np
+                im = np.load(ipath)
+                self.img_stamp = st
+                self.img_pub.publish(Image(header=Header(frame_id="head", stamp=self.get_clock().now().to_msg()), height=im.shape[0], width=im.shape[1],
+                                           encoding="rgb8", is_bigendian=0, step=3 * im.shape[1], data=np.ascontiguousarray(im, np.uint8).tobytes()))
         except (OSError, ValueError):
             pass
         q = self.data.get("q")

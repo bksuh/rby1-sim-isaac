@@ -69,19 +69,24 @@ def set_ignore(ignore=()):
     return True
 
 
+PL_WHY = []
+
+
 def plan_legs(side, q0, first, poses, box=None, steps=None):
     """IK along straight legs first -> poses...; an item {"E"} keeps only the tool axis (turn free). Collision checked at every step (the held box from the
     second leg on). (start q, [path per leg]) or None."""
     s0 = ik.solve(side, first, q0)
     if s0 is None:
+        PL_WHY[:] = ["no IK at the first pose"]
         return None
     qe = {**q0, **s0}                                                   # every leg's end first: most candidates fail there
-    for E_ in poses:
+    for j_, E_ in enumerate(poses):
         free = isinstance(E_, dict)
         if free and E_.get("torso"):
             qe = _with_torso(qe, E_["torso"])
         se = ik.solve(side, E_["E"] if free else E_, qe, free_yaw=free)
         if se is None:
+            PL_WHY[:] = [f"no IK at leg end {j_}"]
             return None
         qe = {**qe, **se}
     qq, legs, prev = {**q0, **s0}, [], first
@@ -101,9 +106,12 @@ def plan_legs(side, q0, first, poses, box=None, steps=None):
                 qq = {**qq, **{k: t0[k] + (i_ + 1) / len(seg) * (t1[k] - t0[k]) for k in TORSO}}
             s_ = ik.solve(side, E, qq, free_yaw=free)
             if s_ is None or max(abs(s_[k] - qq[k]) for k in s_) > jump:
+                PL_WHY[:] = [f"leg {len(legs)} step {i_}: {'no IK' if s_ is None else 'joint jump'}"]
                 return None
             qq = {**qq, **s_}
-            if collide.hits(qq, {side: box} if box and legs else None, first=True, ignore=IGNORE):
+            h_ = collide.hits(qq, {side: box} if box and legs else None, first=True, ignore=IGNORE)
+            if h_:
+                PL_WHY[:] = [f"leg {len(legs)} step {i_}: {h_[0]}"]
                 return None
             path.append(dict(qq))
         legs.append(path)
@@ -169,6 +177,24 @@ def peg_plan(side, q, T0, Ts, torso, turns, torso2=None):
             r = plan_legs(side, qt, Tp, [Tg, E_lift, {"E": E_high, "torso": torso2 or torso}, E_high, E_over], box, [FINE, COARSE, COARSE, COARSE, FINE])
             if r:
                 return r, held, turn, box
+    return None
+
+
+def peg_pick(side, q, T0):
+    """A pin-down peg's back grasp and lift only (its socket not known yet): the first torso / grasp that works, as peg_plan's (plan, held, turn, box)."""
+    cands = grasp.grasps("peg", T0, deep=True)[0]
+    pres = grasp.grasps("peg", T0, standoff=0.08, deep=True)[0]
+    for torso in TORSOS + [(sq, lean) for lean in (0.2, 0.05) for sq in (0.6, 0.75, 0.85)]:   # nearly upright too (a peg close to the robot)
+        qt = _with_torso(q, torso)
+        for Tg, Tp in zip(cands, pres):
+            held = inv(Tg) @ T0
+            box = (held @ _offset(0.0255), (0.072, 0.054, 0.051))
+            for lift in (0.18, LIFT, 0.10, 0.06):                      # as high as this torso reaches (high: the held peg clears its neighbours)
+                E_lift = Tg.copy()
+                E_lift[2, 3] += lift
+                r = plan_legs(side, qt, Tp, [Tg, E_lift], box, [FINE, COARSE])
+                if r:
+                    return r, held, 0.0, box
     return None
 
 
@@ -300,18 +326,32 @@ def schedule(kind, q, est, placed=None, only=None, taken=(), key_known=False, sh
     return phases
 
 
+PT_WHY = []
+
+
+def pt_why():
+    """Why the last peg_tail found nothing: the distinct reasons, most common first."""
+    from collections import Counter
+    return [f"{n}x {w.split(': ', 1)[1]}" for w, n in Counter(PT_WHY).most_common(4)] if PT_WHY else []
+
+
 def peg_tail(side, q, held, Ts, turns, box):
     """From where the peg hand is now (peg held as `held`, measured after the lift), the rest: carry with the tool vertical, turn, down to just over the
     socket. Keyed: the other turn must be reachable from there too (the retry). (plan, held, turn, box) in schedule()'s format, or None."""
     E_cur = ik.ee_pose(side, q)
     fallback = None
+    PT_WHY.clear()
     for turn in turns:
         E_over = over(Ts, 0.045, turn) @ inv(held)
-        E_high = E_over.copy()
-        E_high[2, 3] = max(E_cur[2, 3], E_over[2, 3])
         r = None
-        for t2 in [None] + TORSOS:                                       # the torso may lean on towards the socket while carrying
-            r = plan_legs(side, q, E_cur, [{"E": E_high, "torso": t2}, E_high, E_over], box, [COARSE, COARSE, FINE])
+        for dz in (0.15, 0.08, 0.0):                                     # carried at most 15 cm over the socket (from a handover high at the chest the hand comes down)
+            E_high = E_over.copy()
+            E_high[2, 3] = E_over[2, 3] + min(dz, max(0.0, E_cur[2, 3] - E_over[2, 3]))
+            for t2 in [None] + TORSOS:                                   # the torso may lean on towards the socket while carrying
+                r = plan_legs(side, q, E_cur, [{"E": E_high, "torso": t2}, E_high, E_over], box, [COARSE, COARSE, FINE])
+                if r:
+                    break
+                PT_WHY.append(f"turn {np.degrees(turn):.0f} dz {dz} torso {t2}: {PL_WHY[0] if PL_WHY else '?'}")
             if r:
                 break
         if r is None:
@@ -419,3 +459,21 @@ def turn_plan(side, q, T0, kind, station, want, table=0.780):
 def hits(q, held=None, ignore=None):
     """Collision pairs at joint values q (collide.hits; the current ignore list unless one is given)."""
     return collide.hits(q, held, first=True, ignore=set(IGNORE if ignore is None else ignore))
+
+
+def peg_diag(side, q, T0, Ts, shape):
+    """Debug: why no peg plan. Torsos reaching the grasp (pick) / the over-socket pose (place), and the first plan_legs failure."""
+    cands = grasp.grasps("peg", T0, deep=True)[0]
+    pres = grasp.grasps("peg", T0, standoff=0.08, deep=True)[0]
+    pick = [t for t in TORSOS if any(ik.solve(side, Tp, _with_torso(q, t)) and ik.solve(side, Tg, _with_torso(q, t)) for Tg, Tp in zip(cands, pres))]
+    goals = [over(Ts, 0.045, turn) @ inv(inv(Tg) @ T0) for Tg in cands for turn in turns_of(shape, False)]
+    place = [t for t in TORSOS if any(ik.solve(side, E, _with_torso(q, t)) for E in goals)]
+    tried = []
+    for a in pick[:3]:
+        for b in place[:3]:
+            r = peg_plan(side, q, T0, Ts, a, turns_of(shape, False), b)
+            tried.append((a, b, bool(r), list(PL_WHY)))
+            if r:
+                return {"grasps": len(cands), "pick": pick, "place": place, "tried": tried}
+    return {"grasps": len(cands), "pick": pick, "place": place, "tried": tried,
+            "grasp_z": [float(Tg[2, 3]) for Tg in cands], "goal_z": [float(E[2, 3]) for E in goals[:2]]}

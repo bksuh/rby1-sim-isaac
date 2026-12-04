@@ -182,10 +182,29 @@ class Kit:
             v = self.wait(curobo_client.valid, [q, {**q, **goal}])
             hit = ("" if v and v[1] else f", our checker at the goal: {self.plan('hits', {**q, **goal})}") + ("" if v and v[0] else f", at the start: {self.plan('hits', q)}")
             self.out.append(f"   (cuRobo found no path [{self.note}]: start {'free' if v and v[0] else 'IN COLLISION'}, goal {'free' if v and v[1] else 'IN COLLISION'}{hit})")
+            if v and not v[0]:
+                self.out.append(f"      (cuRobo start collision with: {self.cu_why(q)})")
+            self.out.append(f"      (cuRobo says: {({k: v_ for k, v_ in curobo_client.LAST.items() if k not in ('pos',)})}; goal {({k: round(float(v_), 2) for k, v_ in goal.items()})}; start {({k: round(float(q[k]), 2) for k in goal})})")
             return None
         names_, dt_, P, ms = r
         self.cu_ms.append(ms)
         return [{**q, **dict(zip(names_, row))} for row in P[::max(1, len(P) // 60)]] + [{**q, **dict(zip(names_, P[-1]))}]   # dense: the spline stays on the planned path
+
+    def cu_why(self, q):
+        """DEBUG: what cuRobo's start collision is with: 'self/table' (no parts), else the parts that each alone make it collide."""
+        import curobo_client
+        poses, ign = getattr(self, "_scene", ({}, []))
+        curobo_client.scene({}, [])
+        why = [] if curobo_client.valid([q])[0] else ["self/table"]
+        if not why:
+            for m, T in poses.items():
+                if m in ign:
+                    continue
+                curobo_client.scene({m: T}, [])
+                if not curobo_client.valid([q])[0]:
+                    why.append(m)
+        curobo_client.scene(poses, ign)
+        return why
 
     def escape(self, q, up=0.06):
         """Both hands straight up `up` metres, played without the collision check (to get out of a part's margin)."""
@@ -227,13 +246,24 @@ class Kit:
         v = self.wait(curobo_client.valid, [q])
         if v and not v[0]:
             q = self.escape(q)
+        h0 = self.plan("hits", q, held)
+        if h0 and any("obst_" in h or "table" in h for h in h0) and not (v and not v[0]):   # in a part's margin by our checker (cuRobo let it be): hands up first
+            q = self.escape(q)
+            h0 = self.plan("hits", q, held)
+        if h0 and all("obst_" not in h and "table" not in h and "held_" not in h for h in h0):   # the arm itself sagged into the body: out along the way to the goal first
+            q_out = {k: q[k] + 0.15 * (goal[k] - q[k]) if k in goal else q[k] for k in q}
+            self.out.append(f"   (started in a self-contact {h0[0]}: eased out towards the goal) [{self.note}]")
+            q = self.play(q, self.plan("trajectory", q, {"left": [q_out], "right": [q_out]}, None, self.VMAX, 1.0 / 60, 0.3, False), extra)
+        direct = self.plan("trajectory", q, {"left": [{**q, **goal}], "right": [{**q, **goal}]}, held, self.VMAX, 1.0 / 60, 0.0)
+        if direct is not None:                                         # a straight line in joint space is clear: the plainest motion, no detour
+            return self.play(q, direct, extra), True
         smp = self.traj(q, goal)
         if smp is None:
             v = self.wait(curobo_client.valid, [{**q, **goal}])
             if v and not v[0]:                                         # the goal itself collides: no detour helps
                 return q, False
             home = {k: RB_.WORK[k] for k in goal if k in RB_.WORK}
-            if max(abs(q[k] - home[k]) for k in home) > 0.05:
+            if max(abs(q[k] - home[k]) for k in home) > 0.05 and max(abs(goal[k] - home[k]) for k in home) > 0.05:   # the goal is home already: the same try again
                 s1 = self.traj(q, home)
                 s2 = self.traj({**q, **home}, goal) if s1 else None
                 if s1 and s2:
@@ -270,6 +300,7 @@ class Kit:
         """Every part where it lies now as an obstacle (our checker and cuRobo); RViz shows each part's 6D pose."""
         import curobo_client
         poses = {m: self.true_T(m) for m in self.PARTS}
+        self._scene = (poses, list(ignore))
         self.plan("set_obstacles", poses, list(ignore))
         self.wait(curobo_client.scene, poses, list(ignore))
         show, labels = {}, {}

@@ -34,3 +34,11 @@ Thumbs.db
 
 # course slides (not ours to publish)
 /week*.pdf
+final/.abort
+
+# large / generated (shared separately)
+/recordings/
+/videos/
+/*.mp4
+final/models/
+final/*.pt

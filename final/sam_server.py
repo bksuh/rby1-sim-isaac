@@ -18,19 +18,21 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import hand_net  # noqa: E402
 import part_net  # noqa: E402
 
-MODEL = os.path.join(os.path.dirname(os.path.abspath(__file__)), "models", "part_net.pt")
-_net = {"mtime": None, "net": None}
+MODELS = {w: os.path.join(os.path.dirname(os.path.abspath(__file__)), "models", f) for w, f in (("part", "part_net.pt"), ("held", "part_net_held.pt"), ("bin", "part_net_bin.pt"))}
+_nets = {w: {"mtime": None, "net": None} for w in MODELS}
 
 
-def classify(crops):
-    """[{"probs": 10 class probabilities (part_net.CLASSES), "axis": unit mating axis in the camera frame}] per crop; the model file is reloaded when it changes."""
-    mtime = os.path.getmtime(MODEL)
-    if _net["mtime"] != mtime:
+def classify(crops, which="part"):
+    """[{"probs": 10 class probabilities (part_net.CLASSES), "axis": unit mating axis in the camera frame}] per crop; "part": the table scan's model, "held":
+    the held-peg view's; a model file is reloaded when it changes."""
+    path, slot = MODELS[which], _nets[which]
+    mtime = os.path.getmtime(path)
+    if slot["mtime"] != mtime:
         net = part_net.model()
-        net.load_state_dict(torch.load(MODEL, map_location="cpu")["state"])
-        _net["net"], _net["mtime"] = net.cuda().eval(), mtime
+        net.load_state_dict(torch.load(path, map_location="cpu")["state"])
+        slot["net"], slot["mtime"] = net.cuda().eval(), mtime
     with torch.no_grad():
-        o = _net["net"](part_net.to_tensor(crops).cuda()).float().cpu()
+        o = slot["net"](part_net.to_tensor(crops).cuda()).float().cpu()
     p = torch.softmax(o[:, :len(part_net.CLASSES)], 1)
     a = torch.nn.functional.normalize(o[:, len(part_net.CLASSES):], dim=1)
     return [{"probs": pi.tolist(), "axis": ai.tolist()} for pi, ai in zip(p, a)]
@@ -91,7 +93,7 @@ def main(path):
                             continue
                         if head.get("op") == "classify":              # part_net on crops (N x 128 x 128 x 3)
                             crops = np.frombuffer(conn.recv_bytes(), np.uint8).reshape(head["n"], part_net.SIZE, part_net.SIZE, 3)
-                            conn.send_bytes(json.dumps(classify(crops)).encode())
+                            conn.send_bytes(json.dumps(classify(crops, head.get("model", "part"))).encode())
                             continue
                         rgb = np.frombuffer(conn.recv_bytes(), np.uint8).reshape(head["h"], head["w"], 3)
                         img = Image.fromarray(rgb)

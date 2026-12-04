@@ -150,6 +150,67 @@ def train(ds, out, epochs=30, batch=256):
     print("saved", out)
 
 
+def finetune(folder, base, out, epochs=15, batch=128):
+    """The held-peg view (showgen.py crops): part_net's weights as the start, trained on these crops; every 10th crop held out. Saved separately (the
+    table scan keeps part_net.pt)."""
+    epochs, batch = int(epochs), int(batch)
+    import torch
+    import torch.nn.functional as F
+    files = sorted(glob.glob(os.path.join(folder, "show_*.npz")))
+    X = np.stack([np.load(f)["crop"] for f in files])
+    cls = np.array([int(np.load(f)["cls"]) for f in files])
+    axis = np.stack([np.load(f)["xaxis"] for f in files]).astype(np.float32)   # the held net's second output: the key / flat side (peg +x), camera frame
+    asym = np.isin(cls, [CLASSES.index(c) for c in ("keyed_peg", "d_flat_peg", "keyed_socket", "d_flat_socket")]).astype(np.float32)   # only these have a side to tell
+    val = np.arange(len(files)) % 10 == 0
+    dev = "cuda"
+    net = model()
+    net.load_state_dict(torch.load(base, map_location="cpu")["state"])
+    net = net.to(dev)
+    opt = torch.optim.AdamW(net.parameters(), lr=3e-4, weight_decay=1e-4)
+    steps = epochs * int(np.ceil((~val).sum() / batch))
+    sched = torch.optim.lr_scheduler.OneCycleLR(opt, max_lr=3e-4, total_steps=steps)
+    Xt, Xv = to_tensor(X[~val]), to_tensor(X[val])
+    ct, cv_ = torch.as_tensor(cls[~val]), torch.as_tensor(cls[val])
+    at, av = torch.as_tensor(axis[~val]), torch.as_tensor(axis[val])
+    wt, wv = torch.as_tensor(asym[~val]), torch.as_tensor(asym[val])
+    print(f"train {len(ct)} crops, val {len(cv_)} crops")
+    for ep in range(epochs):
+        net.train()
+        perm = torch.randperm(len(ct))
+        for i in range(0, len(perm), batch):
+            j = perm[i:i + batch]
+            x = Xt[j].to(dev)
+            x = x * (1 + 0.1 * (torch.rand(len(j), 1, 1, 1, device=dev) - 0.5)) + 0.1 * (torch.rand(len(j), 3, 1, 1, device=dev) - 0.5)
+            theta = torch.zeros(len(j), 2, 3, device=dev)
+            sc = 0.9 + 0.2 * torch.rand(len(j), device=dev)
+            theta[:, 0, 0], theta[:, 1, 1] = sc, sc
+            theta[:, :, 2] = 0.12 * (torch.rand(len(j), 2, device=dev) - 0.5)
+            x = F.grid_sample(x, F.affine_grid(theta, x.shape, align_corners=False), padding_mode="border", align_corners=False)
+            o = net(x)
+            w_ = wt[j].to(dev)
+            loss = F.cross_entropy(o[:, :len(CLASSES)], ct[j].to(dev), label_smoothing=0.1) + \
+                ((1 - F.cosine_similarity(o[:, len(CLASSES):], at[j].to(dev))) * w_).sum() / w_.sum().clamp(min=1.0) * 2
+            opt.zero_grad()
+            loss.backward()
+            opt.step()
+            sched.step()
+        acc, ang, _ = evaluate(net, Xv, cv_, av, dev)
+        side_ok = float(np.mean(ang[wv.numpy() > 0] < 90)) if (wv > 0).any() else float("nan")
+        print(f"epoch {ep + 1}: loss {loss.item():.3f}  val class acc {acc:.3f}  key / flat side right {side_ok:.3f} (median {np.median(ang[wv.numpy() > 0]):.0f} deg)", flush=True)
+    net.eval()
+    with torch.no_grad():
+        p = torch.cat([torch.softmax(net(Xv[i:i + 256].to(dev))[:, :len(CLASSES)].float(), 1).cpu() for i in range(0, len(Xv), 256)])
+    conf, pred = p.max(1)
+    for t in (0.5, 0.8, 0.9, 0.95):
+        k = conf > t
+        print(f"claims at confidence > {t}: {k.float().mean():.2f} of crops, right {((pred == cv_) & k).sum() / max(1, k.sum()):.3f}")
+    for c in sorted(set(cls.tolist())):
+        m = cv_ == c
+        print(f"  {CLASSES[c]}: {int(m.sum())} val, right {((pred == cv_) & m).sum() / max(1, m.sum()):.3f}")
+    torch.save({"state": net.state_dict(), "classes": CLASSES}, out)
+    print("saved", out)
+
+
 def curves(hist, epochs, titles=("train loss", "val shape accuracy", "val axis error median [deg]", "val axis within 37 deg"), lims=(None, (0, 1), None, (0.8, 1)),
            name="training"):
     """Learning curves drawn with cv2 after every epoch: into the dashboard's folder when it is open ($RT758_LIVE, shown as a vision step), else /tmp/rt758_dev/train_curve.png."""
@@ -193,4 +254,23 @@ def evaluate(net, X, cls, axis, dev):
 
 
 if __name__ == "__main__":
-    {"build": build, "train": train}[sys.argv[1]](*sys.argv[2:])
+    {"build": build, "train": train, "finetune": finetune}[sys.argv[1]](*sys.argv[2:])
+
+
+def peg_mask(masks, K, T_cam, T_peg, scale=1.0, shape=(480, 640)):
+    """The whole peg's mask from SAM's pieces (it often splits a held peg into plate and pin): the union of the masks that lie mostly (>= 60 %) inside the
+    peg's projected box (72 x 54 x 51 mm, a little grown). K, T_cam: the camera; scale: image pixels per K pixel (0.5 for the half-size head image)."""
+    import cv2
+    c = np.array([[sx * 0.036, sy * 0.027, sz] for sx in (-1, 1) for sy in (-1, 1) for sz in (0.0, 0.051)])
+    P = (T_peg[:3, :3] @ c.T).T + T_peg[:3, 3]
+    pc = (np.linalg.inv(T_cam) @ np.c_[P, np.ones(len(P))].T).T[:, :3]
+    if (pc[:, 2] < 0.05).any():
+        return None
+    uv = np.c_[K[0, 0] * pc[:, 0] / pc[:, 2] + K[0, 2], K[1, 1] * pc[:, 1] / pc[:, 2] + K[1, 2]] * scale
+    box = np.zeros(shape, np.uint8)
+    cv2.fillConvexPoly(box, cv2.convexHull(uv.astype(np.int32)), 1)
+    box = cv2.dilate(box, np.ones((9, 9), np.uint8)) > 0
+    keep = [m for m in masks if m.sum() > 20 and (m & box).sum() >= 0.6 * m.sum()]
+    if not keep:
+        return None
+    return np.any(np.stack(keep), axis=0)
