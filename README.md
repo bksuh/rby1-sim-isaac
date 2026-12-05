@@ -1,5 +1,120 @@
 > Astra 독립 포팅의 실행·가중치·검증 안내: [README_ASTRA.md](README_ASTRA.md)
 
+# Round 14 배포판 설치 (`astra/round14`)
+
+RT758 조립 과제(RB-Y1, Isaac Sim 6.0)의 소켓 단계 14차 버전입니다. 코드는 이 브랜치에 있고,
+모델 가중치는 용량 때문에 Git에 없고 구글 드라이브로 따로 받습니다.
+14차가 무엇을 바꿨고 어떤 결과였는지는 [docs/RELEASE_ROUND14.md](docs/RELEASE_ROUND14.md)에 있습니다.
+
+## 1. 접근 권한
+
+- **이 저장소(fork)**: private일 수 있습니다. 열리지 않으면 저장소 소유자에게 Collaborator 추가를 요청하세요.
+- **가중치 구글 드라이브 폴더**: 링크는 공개하지 않습니다. 저장소 소유자에게 문의하세요.
+
+## 2. 코드 받기
+
+```bash
+git clone -b astra/round14 https://github.com/bksuh/rby1-sim-isaac.git rby1_course_astra
+cd rby1_course_astra
+```
+
+아래의 모든 경로는 이 `rby1_course_astra/` 폴더 기준입니다.
+
+## 3. 가중치 배치
+
+드라이브 폴더(`astra_round14_weights/`, 약 4.1 GB)를 받으면 안에 `README.txt`, `models/`,
+`final/models/`, `third_party/` 가 있습니다. **폴더 구조 그대로** 저장소 루트에 합치면 됩니다.
+
+```bash
+# 받은 폴더가 ~/Downloads/astra_round14_weights 라면
+rsync -a ~/Downloads/astra_round14_weights/models/       models/
+rsync -a ~/Downloads/astra_round14_weights/final/models/ final/models/
+rsync -a ~/Downloads/astra_round14_weights/third_party/  third_party/
+```
+
+배치가 끝나면 아래와 같아야 합니다.
+
+| 경로 | 크기 | 쓰는 곳 |
+|---|---|---|
+| `models/sam3/` (폴더) | 3.4 GB | 부품 마스크, SAM3 (`facebook/sam3`), 기본 마스크 방식 |
+| `models/fa_multiview.pt` | 86 MB | 소켓 구멍 방향 CNN (보정 때 찍은 RGB를 다시 씀) |
+| `models/fast_foundationstereo/c_fast_foundationstereo.onnx` | 103 MB | 스테레오 깊이 원본 모델 |
+| `models/fast_foundationstereo/c_fast_foundationstereo_480x640_fp16.engine` | 94 MB | 위 모델의 TensorRT 엔진 (실행 시 이 파일을 읽음) |
+| `models/fp_trt/` (폴더: `refiner.onnx`, `scorer.onnx`, `*_fp16.engine`) | 약 200 MB | FoundationPose 자세 정밀화 |
+| `third_party/FoundationPose/` (폴더, `weights/` 포함) | 326 MB | FoundationPose 코드와 가중치 |
+| `final/models/part_net.pt` | 45 MB | 부품 모양 분류 (책상 위) |
+| `final/models/part_net_bin.pt` | 45 MB | 부품 모양 분류 (바구니 안) |
+| `final/models/part_net_held.pt` | 45 MB | 부품 모양 분류 (손에 든 상태) |
+| `final/models/yolo_shape.pt` | 20 MB | 모양 검출 |
+
+확인:
+
+```bash
+ls models/sam3 models/fp_trt models/fast_foundationstereo
+ls -la models/fa_multiview.pt final/models/*.pt
+ls third_party/FoundationPose/weights
+```
+
+### TensorRT 엔진(`.engine`)은 GPU에 묶여 있습니다
+
+`.engine` 파일은 만든 GPU 종류와 TensorRT 버전에서만 열립니다 (배포한 엔진: C-FFS는 TRT 11.5,
+RTX 4090에서 빌드). 다른 GPU라면 같은 폴더의 `.onnx`로 다시 만들어 같은 이름으로 덮어쓰세요.
+
+```bash
+trtexec --onnx=models/fast_foundationstereo/c_fast_foundationstereo.onnx \
+        --saveEngine=models/fast_foundationstereo/c_fast_foundationstereo_480x640_fp16.engine --fp16
+trtexec --onnx=models/fp_trt/refiner.onnx --saveEngine=models/fp_trt/refiner_fp16.engine --fp16
+trtexec --onnx=models/fp_trt/scorer.onnx  --saveEngine=models/fp_trt/scorer_fp16.engine  --fp16
+```
+
+엔진 파일 경로를 바꾸려면 `RT758_FFS_ENGINE` 환경변수로 지정할 수 있습니다 (`final/astra_config.py`).
+
+## 4. 실행 환경
+
+가중치 외에 각자 준비해야 하는 것입니다. 경로는 `final/astra_config.py`의 기본값이며,
+모두 환경변수로 바꿀 수 있습니다.
+
+| 필요한 것 | 기본 위치 | 바꾸는 환경변수 |
+|---|---|---|
+| Isaac Sim 6.0 | `~/isaacsim-6.0.0` | `ISAAC_ROOT` |
+| 과목 시뮬레이터 (`RT758-RBY1-Assembly`) → `runtime/course` | `../../RT758-RBY1-Assembly` 에서 복사 | `RT758` |
+| 인식용 venv | `.venv_perception` | `RT758_SAM_PYTHON` |
+| 동작용 venv | `.venv_motion` | `RT758_MOTION_PYTHON` |
+| FoundationPose TRT venv | `.venv_ffs` | |
+| Conda 환경 `foundation_stereo`, `foundationpose`, `curobo` | `~/anaconda3/envs/` | `ASTRA_CONDA` |
+| FoundationStereo 코드 | `../../FoundationStereo` | `RT758_FS_REPO` |
+
+venv 만드는 법과 `runtime/course` 준비(`tools/prepare_local.py`)는
+[README_ASTRA.md의 "로컬 준비"](README_ASTRA.md#로컬-준비)를 따르세요.
+`prepare_local.py`는 `models/` 와 `third_party/FoundationPose/` 가 이미 있으면 복사하지 않고 넘어가므로,
+3단계에서 가중치를 먼저 넣어 두면 `rby1_fast_astra` 저장소 없이도 됩니다.
+단, `.venv_ffs`는 없으면 `../rby1_fast_astra/.venv_ffs`로 링크를 만들려고 하니, 미리 직접 만들어 두세요.
+
+## 5. 실행
+
+```bash
+# 시뮬레이터 + RViz 켜기 (준비될 때까지 약 15초 대기)
+python3 tools/session.py start && until [ -f runs/live/ready.json ]; do sleep 2; done
+
+# 전체 과제: 소켓 4개를 넣으면 페그로 넘어감 (기본값 --box 4 --side 2)
+python3 tools/session.py run --seed 9
+
+# 14차 측정과 같은 조건: 소켓 5개만
+python3 tools/session.py run --seed 9 --box 0 --side 0 --no-pegs
+
+# 끄기
+python3 tools/session.py stop
+```
+
+- 시드만 바꿔 다시 돌릴 때는 `run`만 다시 실행하면 됩니다 (시뮬레이터는 켜 둔 채로).
+- `final/*.py`를 고친 뒤에는 `python3 tools/session.py stop-sim` 후 다시 `start`하세요.
+  켜 둔 시뮬레이터는 고치기 전의 `.pyc`를 계속 쓸 수 있습니다.
+- 로그와 결과: `runs/live/` (작업별 `runs/live/jobs/<job_id>/progress.log`).
+- 소켓 실행 중 사용하는 설정은 모두 14차 기본값입니다: 엔코더 오프셋 켬, ArUco 보정 켬,
+  헤드 FoundationStereo 8회 반복, CNN 구멍 방향, 헤드 관측이 충분하면 손목 재촬영 생략.
+
+---
+
 # RBY1 비주얼 서보잉 pick & place (Isaac Sim)
 
 Rainbow Robotics **RB-Y1**을 NVIDIA Isaac Sim에서 카메라만 보고 상자를 집어서 원하는 위치에 내려놓게 만든 프로젝트야. DGIST *Intelligent Robot Manipulation* 수업의 카메라-로봇 캘리브레이션, 포즈 추정, 비주얼 서보잉 과제를 RBY1 시뮬레이터 위에서 해보려고 [RainbowRobotics/rby1-sim-isaac](https://github.com/RainbowRobotics/rby1-sim-isaac)를 fork해서 만들었어. 시뮬레이터 본체와 SDK 연동은 upstream 그대로고, 이 fork가 얹은 것만 아래에 적었어. (upstream README는 [docs/UPSTREAM_README.md](docs/UPSTREAM_README.md)에 그대로 있어.)
