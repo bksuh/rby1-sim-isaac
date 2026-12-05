@@ -3,6 +3,10 @@ true pose (yellow socket / blue peg), estimates as green meshes, the bin slots a
 and a status line.  source /opt/ros/jazzy/setup.bash; ROS_DOMAIN_ID=77 python3 final/rviz/live.py   (launch.sh live)"""
 import json
 import os
+from pathlib import Path
+import sys
+sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
+import bin_slots
 
 import rclpy
 from geometry_msgs.msg import Point
@@ -13,11 +17,21 @@ from std_msgs.msg import Header
 from visualization_msgs.msg import Marker, MarkerArray
 
 from show_cams import quat_from_R
+from hud import render as render_hud
+from job_clock import JobClock
+from gt_labels import comparisons, suffix
+from camera_panel import render as render_cameras, enabled as cameras_enabled, disabled_panel
 
 PATH = os.environ.get("RT758_RVIZ_LIVE", "/tmp/rt758_dev/live.json")
 BLOCKS = os.environ.get("RT758", "/home/hyoseok/rt758-assembly") + "/sim/blocks"
 FOOT = (0.084, 0.066)          # socket footprint (body x along base x in the slot)
 GREEN = (0.1, 0.95, 0.2)
+# Same candidate coordinates as the planner; intermediate positions overlap.
+TOP_GUIDES = {
+    "Top-middle": ((*bin_slots.SLOTS['Top-middle'],bin_slots.FLOOR), (0.0, 0.95, 0.95)),
+    "Top-right-middle": ((*bin_slots.SLOTS['Top-right-middle'],bin_slots.FLOOR), (1.0,0.65,0.1)),
+    "Top-left-middle": ((*bin_slots.SLOTS['Top-left-middle'],bin_slots.FLOOR), (0.3,0.65,1.0)),
+}
 
 
 def pose_of(m, T):
@@ -33,7 +47,13 @@ class Live(Node):
         self.mk = self.create_publisher(MarkerArray, "live_markers", QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL))
         self.stamp, self.data = None, {}
         self.cloud_pub = self.create_publisher(PointCloud2, "stereo_cloud", QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL))
+        self.hud_pub = self.create_publisher(Image, "perception_hud/image", QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL))
+        self.hud_time = 0.0
+        self.job_clock = JobClock(Path(PATH).parent/'jobs')
         self.img_pub = self.create_publisher(Image, "head_cam/image", QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL))
+        self.head_pub = self.create_publisher(Image, "head_cam/live", QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL))
+        self.camera_time = 0.
+        self.camera_enabled = None
         self.img_stamp = None
         self.cloud_stamp = None
         self.create_timer(0.1, self.tick)
@@ -53,10 +73,17 @@ class Live(Node):
         clear.action = Marker.DELETEALL
         arr.markers.append(clear)
         i = 0
-        for name, (x, y, z) in self.data.get("slots", {}).items():
-            hx, hy = FOOT[0] / 2, FOOT[1] / 2
-            m = self.marker("slot", i, Marker.LINE_LIST, GREEN)
-            m.scale.x = 0.003
+        # The current planner configuration wins over stale snapshots from old jobs.
+        slots = {name: (*xy,bin_slots.FLOOR) for name,xy in bin_slots.SLOTS.items()}
+        for name, (x, y, z) in slots.items():
+            top = name in TOP_GUIDES
+            color = TOP_GUIDES[name][1] if top else GREEN
+            selected = {d['slot'] for d in self.data.get('placement',{}).get('selected',[])}
+            if name in selected:
+                color = (1.0,.8,.1)
+            hx, hy = (FOOT[1] / 2, FOOT[0] / 2) if top else (FOOT[0] / 2, FOOT[1] / 2)
+            m = self.marker("slot", i, Marker.LINE_LIST, color)
+            m.scale.x = 0.006 if name in selected else 0.003
             sq = [(x - hx, y - hy), (x + hx, y - hy), (x + hx, y + hy), (x - hx, y + hy)]
             pts = []
             for a, b in zip(sq, sq[1:] + sq[:1]):
@@ -64,13 +91,14 @@ class Live(Node):
             pts += [(x - hx, y, z + 0.001), (x + hx, y, z + 0.001), (x, y - hy, z + 0.001), (x, y + hy, z + 0.001), (x, y, z), (x, y, z + 0.25)]
             m.points = [Point(x=float(a), y=float(b), z=float(c)) for a, b, c in pts]
             arr.markers.append(m)
-            t = self.marker("slot_label", i, Marker.TEXT_VIEW_FACING, GREEN)
+            t = self.marker("slot_label", i, Marker.TEXT_VIEW_FACING, color)
             t.pose.position.x, t.pose.position.y, t.pose.position.z = x, y, z + 0.27
             t.scale.z = 0.02
-            t.text = f"{name}_slot"
+            t.text = name if top else f"{name}_slot"
             arr.markers.append(t)
             i += 1
         labels = self.data.get("labels", {})
+        gt_checks = comparisons(self.data.get("est", {}), self.data.get("parts", {}))
         for group, color, alpha in (("parts", None, 1.0), ("est", GREEN, 0.5), ("targets", GREEN, 0.25)):
             for name, T in self.data.get(group, {}).items():
                 part = name if os.path.isdir(f"{BLOCKS}/{name}") else name.split(":")[0]
@@ -97,10 +125,12 @@ class Live(Node):
                         arr.markers.append(a_)
                         i += 1
                 if group == "est" and name in labels:                       # what the scan made of it, over it
-                    t = self.marker("est_label", i, Marker.TEXT_VIEW_FACING, (1.0, 1.0, 1.0) if not labels[name].startswith("unknown") else (1.0, 0.5, 0.2))
+                    check = gt_checks[name]  # Evaluation only; never written back to the controller.
+                    t = self.marker("est_label", i, Marker.TEXT_VIEW_FACING, check['color'])
                     t.pose.position.x, t.pose.position.y, t.pose.position.z = T[0][3], T[1][3], T[2][3] + 0.09
                     t.scale.z = 0.016
-                    t.text = labels[name].replace(", ", ",").replace(" ", "_")     # RViz2 spreads words apart on spaces
+                    text = labels[name] + "\n" + suffix(check)
+                    t.text = text.replace(", ", ",").replace(" ", "_")     # RViz2 spreads words apart on spaces
                     arr.markers.append(t)
                     i += 1
         prog = int(self.data.get("progress", 0))
@@ -147,6 +177,7 @@ class Live(Node):
         return arr
 
     def tick(self):
+        import time
         try:
             st = os.stat(PATH).st_mtime
             if st != self.stamp:
@@ -166,18 +197,40 @@ class Live(Node):
                                                    is_bigendian=False, point_step=16, row_step=16 * len(pts), data=pts.astype(np.float32).tobytes(), is_dense=True))
         except (OSError, ValueError):
             pass
-        ipath = os.path.join(os.path.dirname(PATH), "head.npy")         # the head camera image of the last look, estimates drawn on it
+        ipath = os.path.join(os.path.dirname(PATH), 'head.npy')
+        camera_on = cameras_enabled(Path(PATH).parent)
+        if camera_on != self.camera_enabled:
+            self.camera_enabled = camera_on
+            self.img_stamp = None
+            if not camera_on:
+                panel = disabled_panel()
+                msg = Image(header=Header(frame_id='head',stamp=self.get_clock().now().to_msg()),
+                            height=panel.shape[0],width=panel.shape[1],encoding='rgb8',is_bigendian=0,
+                            step=3*panel.shape[1],data=panel.tobytes())
+                self.img_pub.publish(msg)
+                self.head_pub.publish(msg)
         try:
-            st = os.stat(ipath).st_mtime
+            st = os.stat(ipath).st_mtime if camera_on else self.img_stamp
             if st != self.img_stamp:
                 import numpy as np
-                im = np.load(ipath)
+                im = np.load(ipath,allow_pickle=False)
                 self.img_stamp = st
-                self.img_pub.publish(Image(header=Header(frame_id="head", stamp=self.get_clock().now().to_msg()), height=im.shape[0], width=im.shape[1],
-                                           encoding="rgb8", is_bigendian=0, step=3 * im.shape[1], data=np.ascontiguousarray(im, np.uint8).tobytes()))
-        except (OSError, ValueError):
+                self.img_pub.publish(Image(header=Header(frame_id='head',stamp=self.get_clock().now().to_msg()),
+                    height=im.shape[0],width=im.shape[1],encoding='rgb8',is_bigendian=0,
+                    step=3*im.shape[1],data=np.ascontiguousarray(im,np.uint8).tobytes()))
+        except (OSError,ValueError):
             pass
+        if camera_on and time.monotonic()-self.camera_time >= .25:
+            self.camera_time = time.monotonic()
+            panel,raw = render_cameras(Path(PATH).parent)
+            self.head_pub.publish(Image(header=Header(frame_id='head',stamp=self.get_clock().now().to_msg()),
+                height=panel.shape[0],width=panel.shape[1],encoding='rgb8',is_bigendian=0,
+                step=3*panel.shape[1],data=panel.tobytes()))
         q = self.data.get("q")
+        if time.monotonic()-self.hud_time > 0.5:
+            self.hud_time=time.monotonic()
+            hud=render_hud({**self.data,'job_clock':self.job_clock.snapshot()})
+            self.hud_pub.publish(Image(header=Header(frame_id="base",stamp=self.get_clock().now().to_msg()),height=hud.shape[0],width=hud.shape[1],encoding="rgb8",is_bigendian=0,step=3*hud.shape[1],data=hud.tobytes()))
         if q:
             js = JointState()
             js.header.stamp = self.get_clock().now().to_msg()

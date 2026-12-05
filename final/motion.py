@@ -35,14 +35,53 @@ def line(A, B, step=0.015, turn=np.radians(5)):
 COARSE, FINE = (0.04, np.radians(10)), (0.01, np.radians(5))      # waypoint spacing: travel legs (the spline joins them) / straight descents
 
 
+_SCENE = {}
 IGNORE = set()                                                      # parts the current call may touch (the one grasped, the socket filled)
 
 
 def set_obstacles(poses, ignore=()):
     """Every part where it lies now (collide.set_obstacles) and the parts the next plans may touch."""
+    _SCENE.clear()
+    _SCENE.update({n:np.array(T,copy=True) for n,T in poses.items()})
     IGNORE.clear()
     IGNORE.update(ignore)
     return collide.set_obstacles(poses)
+
+
+def placement_preview(side,start,candidates,held,poses,ignore=()):
+    """Use the real placement load/above-goal/mesh gates before closing jaws."""
+    import sys
+    import placement_targets
+    previous=dict(_SCENE);ignored=set(IGNORE);tight=get_tight()
+    try:
+        set_obstacles(poses,ignore)
+        set_tight(False)
+        return placement_targets.prepare(sys.modules[__name__],side,start,candidates,held)
+    finally:
+        set_obstacles(previous,ignored)
+        set_tight(tight)
+
+
+def placement_precheck(side,start,candidates,held,poses,ignore=()):
+    return bool(placement_preview(side,start,candidates,held,poses,ignore))
+
+
+def placement_endpoints(side, start, candidates, held, other_fixed=False):
+    import sys
+    import placement_targets
+    return placement_targets.prepare(sys.modules[__name__], side, start, candidates, held, other_fixed)
+
+
+def slot_transport(start, goal, held, vmax=4.5, amax=14.):
+    import sys
+    import placement_transport
+    return placement_transport.route(sys.modules[__name__],start,goal,held,vmax,amax)
+
+
+def turnover_body(candidates, torsos=None):
+    import sys
+    import turnover_body as fallback
+    return fallback.plan(sys.modules[__name__],candidates,torsos)
 
 
 def set_tight(on):
@@ -378,34 +417,112 @@ def straight(side, q, A, B, step=0.015):
 LAST_HIT = []
 
 
-def trajectory(q, segs, held=None, vmax=1.0, dt=1.0 / 60, tmin=0.0, check=True):
-    """One clock for both arms: each side's waypoints (segs {side: [q dict]}, starting from q) joined by a monotone cubic (PCHIP, no overshoot) over arc length,
-    both stretched to the slower side's duration (joint speed <= vmax rad/s), eased in and out; sampled every dt and collision checked at every sample (held
-    boxes as given). [{joint: value}] or None if a sample collides."""
+def _sample_path(q, segs, vmax, dt, tmin, amax, continuous=False, arc_length=False):
+    """Sample paired arms; continuous mode re-evaluates the source spline when slowing."""
     from scipy.interpolate import PchipInterpolator
-    plans, T = {}, max(0.3, tmin)
+    import motion_profile as profile
+    plans, T = {}, max(0.06, tmin)
     for s, path in segs.items():
         keys = ik.ARM[s] + TORSO
         W = np.array([[q[k] for k in keys]] + [[p[k] for k in keys] for p in path])
-        d = np.r_[0.0, np.cumsum(np.abs(np.diff(W, axis=0)).max(axis=1))]
+        curve = PchipInterpolator(np.linspace(0.,1.,len(W)),W,axis=0) if len(W)>1 else None
+        plans[s] = (keys,W,curve)
+        T = max(T,profile.duration(W,keys,vmax,amax))
+    clock = None
+    if arc_length and plans:
+        # Reparameterize the existing curve, not its geometric path. Equal IK
+        # waypoint spacing in Cartesian space can have wildly unequal joint
+        # distances near a singularity. A uniform waypoint clock magnifies that
+        # corner, then the global limiter slows the whole descent/return.
+        grid = np.linspace(0.,1.,max(1001,8*max(len(W) for _,W,_ in plans.values())))
+        columns = {}
+        for keys,W,curve in plans.values():
+            values = curve(grid) if curve is not None else np.repeat(W[-1:],len(grid),axis=0)
+            columns.update({key:values[:,i] for i,key in enumerate(keys)})
+        names = sorted(columns)
+        values = np.column_stack([columns[n] for n in names])
+        velocity,_ = profile.limits(names,vmax,amax)
+        distance = np.r_[0.,np.cumsum(np.linalg.norm(np.diff(values,axis=0)/velocity,axis=1))]
+        if distance[-1] > 1e-10:
+            distance /= distance[-1]
+            keep = np.r_[True,np.diff(distance)>1e-12]
+            clock = PchipInterpolator(distance[keep],grid[keep])
+    for _ in range(12):
+        n = max(2,int(np.ceil(T/dt)))
+        ease = profile.smooth(np.linspace(0.,1.,n+1)[1:])
+        if clock is not None:
+            ease = np.clip(clock(ease),0.,1.)
+            ease[-1] = 1.       # keep the exact endpoint, including a stationary tail
+        out = [dict() for _ in range(n)]
+        for keys,W,curve in plans.values():
+            vals = curve(ease) if curve is not None else np.repeat(W[-1:],n,axis=0)
+            for row,value in zip(out,vals):
+                row.update(zip(keys,value))
+        if not continuous:
+            return profile.limit_samples(q,out,dt,vmax,amax)
+        names = sorted(out[0])
+        points = np.array([[q[k] for k in names]]+[[row[k] for k in names] for row in out])
+        scale = profile.sampled_scale(points,names,dt,vmax,amax)
+        if scale <= 1.001:
+            return out
+        # Stretch the smooth spline itself. Linear resampling of an earlier
+        # coarse sample freezes little corners and over-stretches the motion.
+        T = n*dt*scale*1.02
+    raise ValueError('Cannot retime spline within Turbo motion limits')
 
-        plans[s] = (keys, W, d)
-        T = max(T, d[-1] / vmax * 1.5)                                  # x1.5: the eased ends are slower than the middle
-    n = max(2, int(np.ceil(T / dt)))
-    u = np.linspace(0.0, 1.0, n + 1)[1:]
-    ease = 3 * u ** 2 - 2 * u ** 3
-    out = [dict() for _ in range(n)]
-    for s, (keys, W, d) in plans.items():
-        if len(d) < 2:
-            vals = np.repeat(W[-1:], n, axis=0)
-        else:                                                           # knots by waypoint index: the arms keep the pairing pair_free() checked
-            vals = PchipInterpolator(np.linspace(0.0, 1.0, len(W)), W, axis=0)(ease)
-        for i in range(n):
-            out[i].update(zip(keys, vals[i]))
-    for i in range(0, n, 2) if check else ():
+
+def _socket_path(q, segs, vmax, dt, tmin, amax):
+    """One socket timing policy for every leg, with unchanged geometric curves.
+
+    Arc length helps uneven IK steps; an inverse arc clock can be worse at a
+    near-stationary corner. Compare the two smooth clocks under the same caps
+    and use the shorter valid sampling. Never stretch frozen linear samples.
+    """
+    if segs and all(len(path)==1 for path in segs.values()):
+        import joint_point_clock
+        names=set().union(*(set(ik.ARM[s]+TORSO) for s in segs))
+        goals=[{n:path[0].get(n,q[n]) for n in ik.ARM[s]+TORSO} for s,path in segs.items()]
+        # A shared torso is legal only when every arm names the same endpoint.
+        if all(len({goal[n] for goal in goals if n in goal})<=1 for n in TORSO):
+            direct=joint_point_clock.sample(q,goals,names,dt,vmax,amax)
+            if direct is not None:return direct
+    uniform = _sample_path(q,segs,vmax,dt,tmin,amax,continuous=True)
+    arc = _sample_path(q,segs,vmax,dt,tmin,amax,continuous=True,arc_length=True)
+    return min((uniform,arc),key=len)
+
+
+def trajectory(q, segs, held=None, vmax=4.5, dt=1.0 / 60, tmin=0.0, check=True, amax=None, phase_breaks=(), normal_phases=(), socket_clock=False):
+    """Paired arm paths with collision/velocity/acceleration checks.
+
+    Socket handover may supply shared waypoint boundaries: retreat/turn and
+    transport get independent clocks, retaining the two-arm pairing within
+    each phase. Other callers retain their existing timing.
+    """
+    import motion_profile as profile
+    amax = profile.ARM_A if amax is None else amax
+    if not phase_breaks:
+        out = (_socket_path(q,segs,vmax,dt,tmin,amax) if socket_clock else
+               _sample_path(q,segs,vmax,dt,tmin,amax))
+    else:
+        counts = {len(path) for path in segs.values()}
+        cuts = list(phase_breaks)
+        if len(counts)!=1 or cuts!=sorted(set(cuts)) or any(c<=0 or c>=next(iter(counts)) for c in cuts):
+            raise ValueError('Phase boundaries require equal paired path lengths and increasing internal indices')
+        start, current, out = 0, dict(q), []
+        for phase,end in enumerate(cuts+[next(iter(counts))]):
+            chunk = {side:path[start:end] for side,path in segs.items()}
+            v,a = (profile.ARM_V,profile.ARM_A) if phase in normal_phases else (vmax,amax)
+            part = (_socket_path(current,chunk,v,dt,tmin,a) if socket_clock else
+                    _sample_path(current,chunk,v,dt,tmin,a,continuous=True))
+            if out:
+                out.append(dict(current))  # one control tick at the common zero-velocity boundary
+            out.extend(part)
+            current.update(part[-1])
+            start = end
+    for i in range(len(out)) if check else ():
         h = collide.hits({**q, **out[i]}, held, first=True, ignore=IGNORE)
         if h:
-            LAST_HIT[:] = [f"sample {i}/{n}: {h[0]}"]
+            LAST_HIT[:] = [f"sample {i}/{len(out)}: {h[0]}"]
             return None
     return out
 
@@ -477,3 +594,19 @@ def peg_diag(side, q, T0, Ts, shape):
                 return {"grasps": len(cands), "pick": pick, "place": place, "tried": tried}
     return {"grasps": len(cands), "pick": pick, "place": place, "tried": tried,
             "grasp_z": [float(Tg[2, 3]) for Tg in cands], "goal_z": [float(E[2, 3]) for E in goals[:2]]}
+
+
+def solve_ik(side, target, q, **kwargs):
+    """Scene-independent IK for the controller, serialized with native FK data."""
+    return ik.solve_numpy_contract(side, np.asarray(target), q, **kwargs)
+
+
+def placement_load(postures):
+    import posture_load
+    return [posture_load.report(q) for q in postures]
+
+
+def set_joint_velocity_caps(caps):
+    """Use physical actuator caps in command timing; never change the robot."""
+    import motion_profile
+    return motion_profile.set_joint_velocity_caps(caps)

@@ -72,6 +72,7 @@ class Show(Node):
             color = cam.get("color") or COLORS[cand]
             m = Marker()
             m.header.frame_id = f"cam_{name}"
+            m.frame_locked = True  # RViz must retransform this marker as the camera TF moves
             m.ns, m.id, m.type, m.action = "frustum", i, Marker.LINE_LIST, Marker.ADD
             m.scale.x = 0.002
             m.color.r, m.color.g, m.color.b = color
@@ -87,6 +88,7 @@ class Show(Node):
             i += 1
             t = Marker()
             t.header.frame_id = f"cam_{name}"
+            t.frame_locked = True
             t.ns, t.id, t.type, t.action = "label", i, Marker.TEXT_VIEW_FACING, Marker.ADD
             t.pose.position.z = -0.015
             t.pose.orientation.w = 1.0

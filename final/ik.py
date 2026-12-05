@@ -14,6 +14,10 @@ def _limits():
     return out
 
 
+# Optional process boundary for Isaac, which cannot load Pinocchio. The native
+# planning process never installs this callback, so calls cannot recurse.
+REMOTE_SOLVER = None
+
 LIMITS = _limits()
 ARM = {s: [f"{s}_arm_{i}" for i in range(7)] for s in ("left", "right")}
 EE = {"left": kin.Chain("ee_left"), "right": kin.Chain("ee_right")}
@@ -47,6 +51,9 @@ def solve(side, Tt, q, margin=0.05, iters=120, w_rot=1.0, tol=(5e-4, np.radians(
     """Arm joint values {name: rad} (physical) that bring the ee frame to the 4x4 pose T, starting from the full joint dict q; None if it does not converge within the tolerances.
     `w_rot` weights the orientation error (0: position only). free_yaw: only the ee z axis must match T's (tool vertical for a top-down move); the turn about it is
     the arm's choice (5 constraints, one spare degree of freedom)."""
+    if _pin is None and REMOTE_SOLVER is not None:
+        return REMOTE_SOLVER(side, Tt, q, margin=margin, iters=iters,
+                             w_rot=w_rot, tol=tol, free_yaw=free_yaw)
     names = ARM[side]
     lo = np.array([LIMITS[n][0] for n in names]) + margin
     hi = np.array([LIMITS[n][1] for n in names]) - margin
@@ -93,7 +100,7 @@ def solve(side, Tt, q, margin=0.05, iters=120, w_rot=1.0, tol=(5e-4, np.radians(
     return None
 
 
-def _solve_pin(side, Tt, q, x, lo, hi, iters, w_rot, tol, free_yaw):
+def _solve_pin(side, Tt, q, x, lo, hi, iters, w_rot, tol, free_yaw, early_stop_80=True):
     """solve() with Pinocchio's forward kinematics and frame Jacobian (world-aligned at the ee origin)."""
     names = ARM[side]
     qv = _pin.neutral(_MODEL)
@@ -112,10 +119,27 @@ def _solve_pin(side, Tt, q, x, lo, hi, iters, w_rot, tol, free_yaw):
             e = np.r_[Tt[:3, 3] - P[:3, 3], w_rot * rotvec(Tt[:3, :3] @ P[:3, :3].T)]
         if np.linalg.norm(e[:3]) < tol[0] and np.linalg.norm(e[3:]) < tol[1] * max(w_rot, 1e-9) + (1e9 if w_rot == 0 else 0):
             return dict(zip(names, x))
-        if it == 40 and np.linalg.norm(e[:3]) > 0.03 or it == 80 and (np.linalg.norm(e[:3]) > 0.005 or np.linalg.norm(e[3:]) > np.radians(10) * max(w_rot, 1e-9)):
+        if it == 40 and np.linalg.norm(e[:3]) > 0.03 or early_stop_80 and it == 80 and (np.linalg.norm(e[:3]) > 0.005 or np.linalg.norm(e[3:]) > np.radians(10) * max(w_rot, 1e-9)):
             return None                                                # not converging: give up instead of running all the iterations
         Jf = _pin.computeFrameJacobian(_MODEL, _DATA, qv, fid, _pin.ReferenceFrame.LOCAL_WORLD_ALIGNED)[:, vi]
         J = np.vstack([Jf[:3], w_rot * (np.cross(np.cross(Jf[3:].T, P[:3, 2]), Tt[:3, 2]).T if free_yaw else Jf[3:])])
         dx = J.T @ np.linalg.solve(J @ J.T + 0.005 * np.eye(6), e)
         x = np.clip(x + np.clip(dx, -0.25, 0.25), lo, hi)
     return None
+
+
+def solve_numpy_contract(side, Tt, q, margin=.05, iters=120, w_rot=1.,
+                         tol=(5e-4, np.radians(.3)), free_yaw=False):
+    """Native implementation of the Isaac NumPy solver's stopping conditions.
+
+    This endpoint changes only FK/Jacobian evaluation, not convergence budgets,
+    tolerances, joint margins, or collision checks. It reads no scene or seed ID.
+    """
+    if _pin is None:
+        raise RuntimeError('Native IK requires Pinocchio in the motion process')
+    names = ARM[side]
+    lo = np.array([LIMITS[n][0] for n in names])+margin
+    hi = np.array([LIMITS[n][1] for n in names])-margin
+    x = np.clip([q.get(n, 0.) for n in names], lo, hi)
+    return _solve_pin(side, Tt, q, x, lo, hi, iters, w_rot, tol, free_yaw,
+                      early_stop_80=False)

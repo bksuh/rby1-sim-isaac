@@ -90,7 +90,7 @@ def model():
 
 def to_tensor(X):
     import torch
-    x = torch.as_tensor(X).permute(0, 3, 1, 2).float() / 255.0
+    x = torch.as_tensor(np.array(X, copy=True)).permute(0, 3, 1, 2).float() / 255.0
     mean = torch.tensor([0.485, 0.456, 0.406]).view(1, 3, 1, 1)
     std = torch.tensor([0.229, 0.224, 0.225]).view(1, 3, 1, 1)
     return (x - mean) / std

@@ -9,6 +9,7 @@ import os
 import sys
 import time
 from pathlib import Path
+import astra_config
 
 ROOT = Path(os.environ.get("RT758", "/home/hyoseok/rt758-assembly")) / "sim"
 HERE = Path(__file__).resolve().parent
@@ -114,10 +115,19 @@ def run(bench, module, steps, out):
     for pv in part_views.values():
         pv.initialize()
     trace = []                                            # (time, targets, actual) in encoder coordinates: <out>/trace.npz shows where the body sags or drops
+    import job_control
+
+    def receive():
+        while not sim_pipe.poll(.1):
+            job_control.check()
+        job_control.check()
+        return sim_pipe.recv()
+
     try:
         for done in range(1, steps + 1):
+            job_control.check('policy step',bench.ticks)
             sim_pipe.send(bench.observe())
-            cmd = sim_pipe.recv()
+            cmd = receive()
             finished = cmd.pop("__done__", False)
             bench.command(cmd)
             tgt.update({k: float(v) for k, v in cmd.items()})
@@ -138,7 +148,7 @@ def run(bench, module, steps, out):
             pos, quat = view.get_world_poses()
             parts[name] = {"pos": [float(v) for v in pos[0]], "quat": [float(v) for v in quat[0]]}
         sim_pipe.send({"__report__": ({"names": list(bench.names), "bias": [float(b) for b in bench.bias], "parts": parts}, out)})
-        lines.append(sim_pipe.recv())
+        lines.append(receive())
     except (EOFError, BrokenPipeError):
         lines = [f"policy process died after {done} steps (traceback above)"]
     finally:

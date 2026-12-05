@@ -80,14 +80,20 @@ def main():
         os.unlink(sock)
     lst = Listener(sock, family="AF_UNIX")
     print("ready", names, flush=True)
+    last_scene, last_scene_count = None, 0
     while True:
         conn = lst.accept()
         try:
             req = json.loads(conn.recv_bytes())
             if req["fn"] == "scene":
-                sc = scene_of(req.get("parts", {}), set(req.get("ignore", [])))
-                planner.update_world(sc)
-                res = {"ok": True, "n": len(sc.cuboid)}
+                ignored = set(req.get('ignore',[]))
+                visible = {n:T for n,T in req.get('parts',{}).items() if n not in ignored}
+                cached = visible == last_scene
+                if not cached:
+                    sc = scene_of(visible,set())
+                    planner.update_world(sc)
+                    last_scene, last_scene_count = visible, len(sc.cuboid)
+                res = {"ok": True, "n": last_scene_count, "cached": cached}
             elif req["fn"] == "valid":                                  # are these joint configurations collision free (scene + self)?
                 X = torch.tensor([[c[n] for n in names] for c in req["qs"]], device="cuda", dtype=torch.float32)
                 ok_ = planner.graph_planner.check_samples_feasibility(X)

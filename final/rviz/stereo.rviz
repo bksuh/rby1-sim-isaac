@@ -5,7 +5,7 @@ Panels:
     Property Tree Widget:
       Expanded: ~
       Splitter Ratio: 0.5
-    Tree Height: 600
+    Tree Height: 466
   - Class: rviz_common/Views
     Expanded:
       - /Current View1
@@ -14,77 +14,502 @@ Panels:
 Visualization Manager:
   Class: ""
   Displays:
-    - Class: rviz_default_plugins/Grid
+    - Alpha: 0.5
+      Cell Size: 0.10000000149011612
+      Class: rviz_default_plugins/Grid
+      Color: 160; 160; 164
+      Enabled: true
+      Line Style:
+        Line Width: 0.029999999329447746
+        Value: Lines
       Name: Grid
-      Enabled: true
-      Reference Frame: base
-      Cell Size: 0.1
+      Normal Cell Count: 0
+      Offset:
+        X: 0
+        Y: 0
+        Z: 0
+      Plane: XY
       Plane Cell Count: 20
+      Reference Frame: base
       Value: true
-    - Class: rviz_default_plugins/RobotModel
-      Name: RobotModel
-      Enabled: true
+    - Alpha: 0.6000000238418579
+      Class: rviz_default_plugins/RobotModel
+      Collision Enabled: false
+      Description File: ""
       Description Source: Topic
       Description Topic:
+        Depth: 5
+        Durability Policy: Volatile
+        History Policy: Keep Last
+        Reliability Policy: Reliable
         Value: /robot_description
-      Alpha: 0.6
+      Enabled: true
+      Links:
+        All Links Enabled: true
+        Expand Joint Details: false
+        Expand Link Details: false
+        Expand Tree: false
+        FT_sensor_L:
+          Alpha: 1
+          Show Axes: false
+          Show Trail: false
+          Value: true
+        FT_sensor_R:
+          Alpha: 1
+          Show Axes: false
+          Show Trail: false
+          Value: true
+        Link Tree Style: Links in Alphabetic Order
+        base:
+          Alpha: 1
+          Show Axes: false
+          Show Trail: false
+          Value: true
+        ee_finger_l1:
+          Alpha: 1
+          Show Axes: false
+          Show Trail: false
+          Value: true
+        ee_finger_l2:
+          Alpha: 1
+          Show Axes: false
+          Show Trail: false
+          Value: true
+        ee_finger_r1:
+          Alpha: 1
+          Show Axes: false
+          Show Trail: false
+          Value: true
+        ee_finger_r2:
+          Alpha: 1
+          Show Axes: false
+          Show Trail: false
+          Value: true
+        ee_left:
+          Alpha: 1
+          Show Axes: false
+          Show Trail: false
+          Value: true
+        ee_right:
+          Alpha: 1
+          Show Axes: false
+          Show Trail: false
+          Value: true
+        link_head_0:
+          Alpha: 1
+          Show Axes: false
+          Show Trail: false
+          Value: true
+        link_head_1:
+          Alpha: 1
+          Show Axes: false
+          Show Trail: false
+          Value: true
+        link_head_2:
+          Alpha: 1
+          Show Axes: false
+          Show Trail: false
+          Value: true
+        link_left_arm_0:
+          Alpha: 1
+          Show Axes: false
+          Show Trail: false
+          Value: true
+        link_left_arm_1:
+          Alpha: 1
+          Show Axes: false
+          Show Trail: false
+          Value: true
+        link_left_arm_2:
+          Alpha: 1
+          Show Axes: false
+          Show Trail: false
+          Value: true
+        link_left_arm_3:
+          Alpha: 1
+          Show Axes: false
+          Show Trail: false
+          Value: true
+        link_left_arm_4:
+          Alpha: 1
+          Show Axes: false
+          Show Trail: false
+          Value: true
+        link_left_arm_5:
+          Alpha: 1
+          Show Axes: false
+          Show Trail: false
+          Value: true
+        link_left_arm_6:
+          Alpha: 1
+          Show Axes: false
+          Show Trail: false
+          Value: true
+        link_right_arm_0:
+          Alpha: 1
+          Show Axes: false
+          Show Trail: false
+          Value: true
+        link_right_arm_1:
+          Alpha: 1
+          Show Axes: false
+          Show Trail: false
+          Value: true
+        link_right_arm_2:
+          Alpha: 1
+          Show Axes: false
+          Show Trail: false
+          Value: true
+        link_right_arm_3:
+          Alpha: 1
+          Show Axes: false
+          Show Trail: false
+          Value: true
+        link_right_arm_4:
+          Alpha: 1
+          Show Axes: false
+          Show Trail: false
+          Value: true
+        link_right_arm_5:
+          Alpha: 1
+          Show Axes: false
+          Show Trail: false
+          Value: true
+        link_right_arm_6:
+          Alpha: 1
+          Show Axes: false
+          Show Trail: false
+          Value: true
+        link_torso_0:
+          Alpha: 1
+          Show Axes: false
+          Show Trail: false
+          Value: true
+        link_torso_1:
+          Alpha: 1
+          Show Axes: false
+          Show Trail: false
+          Value: true
+        link_torso_2:
+          Alpha: 1
+          Show Axes: false
+          Show Trail: false
+          Value: true
+        link_torso_3:
+          Alpha: 1
+          Show Axes: false
+          Show Trail: false
+          Value: true
+        link_torso_4:
+          Alpha: 1
+          Show Axes: false
+          Show Trail: false
+          Value: true
+        link_torso_5:
+          Alpha: 1
+          Show Axes: false
+          Show Trail: false
+          Value: true
+        wheel_l:
+          Alpha: 1
+          Show Axes: false
+          Show Trail: false
+          Value: true
+        wheel_r:
+          Alpha: 1
+          Show Axes: false
+          Show Trail: false
+          Value: true
+      Mass Properties:
+        Inertia: false
+        Mass: false
+      Name: RobotModel
+      TF Prefix: ""
+      Update Interval: 0
       Value: true
+      Visual Enabled: true
     - Class: rviz_default_plugins/TF
+      Enabled: true
+      Filter (blacklist): ""
+      Filter (whitelist): ""
+      Frame Timeout: 15
+      Frames:
+        All Enabled: true
+        FT_sensor_L:
+          Value: true
+        FT_sensor_R:
+          Value: true
+        base:
+          Value: true
+        cam_head:
+          Value: true
+        cam_head_r:
+          Value: true
+        cam_left:
+          Value: true
+        cam_left_r:
+          Value: true
+        cam_right:
+          Value: true
+        cam_right_r:
+          Value: true
+        ee_finger_l1:
+          Value: true
+        ee_finger_l2:
+          Value: true
+        ee_finger_r1:
+          Value: true
+        ee_finger_r2:
+          Value: true
+        ee_left:
+          Value: true
+        ee_right:
+          Value: true
+        link_head_0:
+          Value: true
+        link_head_1:
+          Value: true
+        link_head_2:
+          Value: true
+        link_left_arm_0:
+          Value: true
+        link_left_arm_1:
+          Value: true
+        link_left_arm_2:
+          Value: true
+        link_left_arm_3:
+          Value: true
+        link_left_arm_4:
+          Value: true
+        link_left_arm_5:
+          Value: true
+        link_left_arm_6:
+          Value: true
+        link_right_arm_0:
+          Value: true
+        link_right_arm_1:
+          Value: true
+        link_right_arm_2:
+          Value: true
+        link_right_arm_3:
+          Value: true
+        link_right_arm_4:
+          Value: true
+        link_right_arm_5:
+          Value: true
+        link_right_arm_6:
+          Value: true
+        link_torso_0:
+          Value: true
+        link_torso_1:
+          Value: true
+        link_torso_2:
+          Value: true
+        link_torso_3:
+          Value: true
+        link_torso_4:
+          Value: true
+        link_torso_5:
+          Value: true
+      Marker Scale: 0.05999999865889549
       Name: TF
-      Enabled: true
-      Show Names: false
-      Show Axes: true
       Show Arrows: false
-      Marker Scale: 0.06
+      Show Axes: true
+      Show Names: false
+      Tree:
+        base:
+          link_torso_0:
+            link_torso_1:
+              link_torso_2:
+                link_torso_3:
+                  link_torso_4:
+                    link_torso_5:
+                      link_head_0:
+                        link_head_1:
+                          link_head_2:
+                            cam_head:
+                              {}
+                            cam_head_r:
+                              {}
+                      link_left_arm_0:
+                        link_left_arm_1:
+                          link_left_arm_2:
+                            link_left_arm_3:
+                              link_left_arm_4:
+                                link_left_arm_5:
+                                  link_left_arm_6:
+                                    FT_sensor_L:
+                                      ee_left:
+                                        cam_left:
+                                          {}
+                                        cam_left_r:
+                                          {}
+                                        ee_finger_l1:
+                                          {}
+                                        ee_finger_l2:
+                                          {}
+                      link_right_arm_0:
+                        link_right_arm_1:
+                          link_right_arm_2:
+                            link_right_arm_3:
+                              link_right_arm_4:
+                                link_right_arm_5:
+                                  link_right_arm_6:
+                                    FT_sensor_R:
+                                      ee_right:
+                                        cam_right:
+                                          {}
+                                        cam_right_r:
+                                          {}
+                                        ee_finger_r1:
+                                          {}
+                                        ee_finger_r2:
+                                          {}
+      Update Interval: 0
       Value: true
     - Class: rviz_default_plugins/MarkerArray
+      Enabled: true
       Name: Custom camera
-      Enabled: true
+      Namespaces:
+        {}
       Topic:
+        Depth: 5
+        Durability Policy: Transient Local
+        History Policy: Keep Last
+        Reliability Policy: Reliable
         Value: /cam_custom
-        Durability Policy: Transient Local
       Value: true
     - Class: rviz_default_plugins/MarkerArray
+      Enabled: true
       Name: Cameras
-      Enabled: true
+      Namespaces:
+        {}
       Topic:
-        Value: /cam_markers
+        Depth: 5
         Durability Policy: Transient Local
+        History Policy: Keep Last
+        Reliability Policy: Reliable
+        Value: /cam_markers
       Value: true
     - Class: rviz_default_plugins/MarkerArray
+      Enabled: true
       Name: Live
-      Enabled: true
+      Namespaces:
+        {}
       Topic:
+        Depth: 5
+        Durability Policy: Transient Local
+        History Policy: Keep Last
+        Reliability Policy: Reliable
         Value: /live_markers
-        Durability Policy: Transient Local
       Value: true
-    - Class: rviz_default_plugins/PointCloud2
-      Name: Stereo cloud
-      Enabled: true
-      Topic:
-        Value: /stereo_cloud
-        Durability Policy: Transient Local
+    - Alpha: 1
+      Autocompute Intensity Bounds: true
+      Autocompute Value Bounds:
+        Max Value: 10
+        Min Value: -10
+        Value: true
+      Axis: Z
+      Channel Name: intensity
+      Class: rviz_default_plugins/PointCloud2
+      Color: 255; 255; 255
       Color Transformer: RGB8
-      Style: Points
+      Decay Time: 0
+      Enabled: true
+      Invert Rainbow: false
+      Max Color: 255; 255; 255
+      Max Intensity: 4096
+      Min Color: 0; 0; 0
+      Min Intensity: 0
+      Name: Stereo cloud
+      Position Transformer: XYZ
+      Selectable: true
       Size (Pixels): 2
+      Size (m): 0.009999999776482582
+      Style: Points
+      Topic:
+        Depth: 5
+        Durability Policy: Transient Local
+        History Policy: Keep Last
+        Reliability Policy: Reliable
+        Value: /stereo_cloud
+      Use Fixed Frame: true
+      Use rainbow: true
       Value: true
     - Class: rviz_default_plugins/Image
-      Name: Cameras (head / wrist mosaic)
       Enabled: true
-      Topic:
-        Value: /head_cam/image
-        Durability Policy: Transient Local
+      Max Value: 1
+      Median window: 5
+      Min Value: 0
+      Name: Cameras (head / wrist mosaic)
       Normalize Range: true
-      Value: true
-    - Class: rviz_default_plugins/PointCloud2
-      Name: GT cloud
-      Enabled: false
       Topic:
-        Value: /gt_cloud
+        Depth: 5
         Durability Policy: Transient Local
+        History Policy: Keep Last
+        Reliability Policy: Reliable
+        Value: /head_cam/image
+      Value: true
+    - Class: rviz_default_plugins/Image
+      Enabled: true
+      Max Value: 1
+      Median window: 5
+      Min Value: 0
+      Name: Head camera (live)
+      Normalize Range: true
+      Topic:
+        Depth: 1
+        Durability Policy: Transient Local
+        History Policy: Keep Last
+        Reliability Policy: Reliable
+        Value: /head_cam/live
+      Value: true
+    - Class: rviz_default_plugins/Image
+      Enabled: true
+      Max Value: 1
+      Median window: 5
+      Min Value: 0
+      Name: Part confidence HUD
+      Normalize Range: true
+      Topic:
+        Depth: 5
+        Durability Policy: Transient Local
+        History Policy: Keep Last
+        Reliability Policy: Reliable
+        Value: /perception_hud/image
+      Value: true
+    - Alpha: 1
+      Autocompute Intensity Bounds: true
+      Autocompute Value Bounds:
+        Max Value: 10
+        Min Value: -10
+        Value: true
+      Axis: Z
+      Channel Name: intensity
+      Class: rviz_default_plugins/PointCloud2
+      Color: 255; 255; 255
       Color Transformer: RGB8
-      Style: Points
+      Decay Time: 0
+      Enabled: false
+      Invert Rainbow: false
+      Max Color: 255; 255; 255
+      Max Intensity: 4096
+      Min Color: 0; 0; 0
+      Min Intensity: 0
+      Name: GT cloud
+      Position Transformer: ""
+      Selectable: true
       Size (Pixels): 2
+      Size (m): 0.009999999776482582
+      Style: Points
+      Topic:
+        Depth: 5
+        Durability Policy: Transient Local
+        History Policy: Keep Last
+        Reliability Policy: Reliable
+        Value: /gt_cloud
+      Use Fixed Frame: true
+      Use rainbow: true
       Value: false
   Enabled: true
   Global Options:
@@ -99,31 +524,47 @@ Visualization Manager:
     - Class: rviz_default_plugins/Select
     - Class: rviz_default_plugins/FocusCamera
     - Class: rviz_default_plugins/Measure
+      Line color: 128; 128; 0
+  Transformation:
+    Current:
+      Class: rviz_default_plugins/TF
   Value: true
   Views:
     Current:
       Class: rviz_default_plugins/Orbit
-      Distance: 2.1
+      Distance: 1.3411216735839844
       Enable Stereo Rendering:
+        Stereo Eye Separation: 0.05999999865889549
+        Stereo Focal Distance: 1
+        Swap Stereo Eyes: false
         Value: false
       Focal Point:
-        X: 0.45
-        Y: 0.0
-        Z: 1.0
+        X: 0.39222288131713867
+        Y: 0.1250033676624298
+        Z: 1.0045695304870605
       Focal Shape Fixed Size: true
-      Focal Shape Size: 0.05
+      Focal Shape Size: 0.05000000074505806
       Invert Z Axis: false
       Name: Current View
-      Near Clip Distance: 0.01
-      Pitch: 0.55
+      Near Clip Distance: 0.009999999776482582
+      Pitch: 0.37520211935043335
       Target Frame: <Fixed Frame>
       Value: Orbit (rviz)
-      Yaw: 0.9
+      Yaw: 0.6449922919273376
     Saved: ~
 Window Geometry:
+  Cameras (head / wrist mosaic):
+    collapsed: false
   Displays:
     collapsed: false
-  Height: 900
-  Width: 1400
+  Height: 1300
   Hide Left Dock: false
-  Hide Right Dock: true
+  Hide Right Dock: false
+  Part confidence HUD:
+    collapsed: false
+  QMainWindow State: 000000ff00000000fd000000010000000000000375000004b6fc0200000004fb0000003a00430061006d00650072006100730020002800680065006100640020002f0020007700720069007300740020006d006f00730061006900630029010000003f000001700000001700fffffffb00000026005000610072007400200063006f006e0066006900640065006e00630065002000480055004401000001b5000003400000001700fffffffb000000100044006900730070006c006100790073000000014c000003a9000000cc00fffffffb0000000a00560069006500770073000000028000000275000000a900ffffff00000685000004b600000004000000040000000800000008fc0000000100000002000000010000000a0054006f006f006c00730100000000ffffffff0000000000000000
+  Views:
+    collapsed: false
+  Width: 2560
+  X: 1080
+  Y: 956

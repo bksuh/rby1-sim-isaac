@@ -11,7 +11,7 @@ from multiprocessing.connection import Listener
 import numpy as np
 import torch
 from PIL import Image
-from transformers import Sam3Model, Sam3Processor
+
 
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -29,7 +29,10 @@ def classify(crops, which="part"):
     mtime = os.path.getmtime(path)
     if slot["mtime"] != mtime:
         net = part_net.model()
-        net.load_state_dict(torch.load(path, map_location="cpu")["state"])
+        checkpoint = torch.load(path, map_location="cpu", weights_only=True)
+        if checkpoint.get("classes") != part_net.CLASSES:
+            raise ValueError(f"Classifier class order mismatch: {path}")
+        net.load_state_dict(checkpoint["state"])
         slot["net"], slot["mtime"] = net.cuda().eval(), mtime
     with torch.no_grad():
         o = slot["net"](part_net.to_tensor(crops).cuda()).float().cpu()
@@ -71,8 +74,13 @@ def shape(rgb):
 
 def main(path):
     dev = "cuda"
-    sam = Sam3Model.from_pretrained("facebook/sam3").to(dev).eval()
-    proc = Sam3Processor.from_pretrained("facebook/sam3")
+    backend = os.environ.get("RT758_SEGMENTER", "color")
+    from mask_backends import Segmenter
+    segmenter = Segmenter(backend)
+    extra_segmenters = {}
+    from mv_service import Service
+    multiview = Service()
+    print(f"segmenter={backend}; classifier=fa_multiview; exact inventory fusion loaded", flush=True)
     text = {}
     if os.path.exists(path):
         os.unlink(path)
@@ -83,6 +91,31 @@ def main(path):
                 try:
                     while True:
                         head = json.loads(conn.recv_bytes())
+                        if head.get('op') == 'segmenter':
+                            import gc
+                            segmenter = None
+                            extra_segmenters.clear()
+                            gc.collect(); torch.cuda.empty_cache()
+                            try:
+                                segmenter = Segmenter(head['name'])
+                                os.environ['RT758_MASK_LOG'] = head.get('log','')
+                                conn.send_bytes(json.dumps({'ok':True,'backend':segmenter.name}).encode())
+                            except Exception as exc:
+                                conn.send_bytes(json.dumps({'error':repr(exc)}).encode())
+                            continue
+                        if head.get("op") == "mv_reset":
+                            multiview.reset()
+                            conn.send_bytes(json.dumps({"ok":True}).encode())
+                            continue
+                        if head.get("op") in ("mv_observe", "mv_predict"):
+                            rgb = np.frombuffer(conn.recv_bytes(), np.uint8).reshape(head["h"],head["w"],3)
+                            try:
+                                result=(multiview.predict if head['op']=='mv_predict' else multiview.observe)(head,rgb)
+                            except Exception as exc:
+                                import traceback
+                                result={"error":repr(exc),"trace":traceback.format_exc()}
+                            conn.send_bytes(json.dumps(result).encode())
+                            continue
                         if head.get("op") == "hand":                  # hand_net on look crops
                             crops = np.frombuffer(conn.recv_bytes(), np.uint8).reshape(head["n"], hand_net.SIZE, hand_net.SIZE, 3)
                             conn.send_bytes(json.dumps(hand(crops)).encode())
@@ -92,28 +125,32 @@ def main(path):
                             conn.send_bytes(json.dumps(shape(img)).encode())
                             continue
                         if head.get("op") == "classify":              # part_net on crops (N x 128 x 128 x 3)
-                            crops = np.frombuffer(conn.recv_bytes(), np.uint8).reshape(head["n"], part_net.SIZE, part_net.SIZE, 3)
-                            conn.send_bytes(json.dumps(classify(crops, head.get("model", "part"))).encode())
+                            conn.recv_bytes()
+                            conn.send_bytes(json.dumps({"error":"part_net classification disabled; use mv_observe with calibrated camera geometry"}).encode())
                             continue
                         rgb = np.frombuffer(conn.recv_bytes(), np.uint8).reshape(head["h"], head["w"], 3)
-                        img = Image.fromarray(rgb)
-                        out, masks = [], []
-                        with torch.no_grad(), torch.autocast("cuda", dtype=torch.bfloat16):
-                            px = proc(images=img, return_tensors="pt").to(dev)
-                            vis = sam.get_vision_features(pixel_values=px.pixel_values)
-                            for w in head["prompts"]:
-                                if w not in text:
-                                    t = proc(text=w, return_tensors="pt").to(dev)
-                                    text[w] = (sam.get_text_features(input_ids=t.input_ids, attention_mask=t.attention_mask, return_dict=True), t.attention_mask)
-                                te, am = text[w]
-                                o = sam(vision_embeds=vis, text_embeds=te, attention_mask=am)
-                                r = proc.post_process_instance_segmentation(o, threshold=head.get("threshold", 0.4), mask_threshold=0.5, target_sizes=[(head["h"], head["w"])])[0]
-                                for m, s, b in zip(r["masks"], r["scores"], r["boxes"]):
-                                    out.append({"prompt": w, "score": float(s), "box": [float(v) for v in b]})
-                                    masks.append(np.packbits(m.bool().cpu().numpy()).tobytes())
-                        conn.send_bytes(json.dumps(out).encode())
-                        for m in masks:
-                            conn.send_bytes(m)
+                        import time
+                        t0 = time.perf_counter()
+                        try:
+                            requested = head.get('backend',segmenter.name)
+                            selected = segmenter
+                            if requested != segmenter.name:
+                                if requested not in extra_segmenters:
+                                    extra_segmenters[requested] = Segmenter(requested)
+                                selected = extra_segmenters[requested]
+                            items = selected(rgb, head['prompts'], head.get('threshold', .4))
+                        except Exception as exc:
+                            import traceback
+                            conn.send_bytes(json.dumps({'error':repr(exc), 'trace':traceback.format_exc()}).encode())
+                            continue
+                        elapsed = (time.perf_counter()-t0)*1000
+                        conn.send_bytes(json.dumps([{k:v for k,v in d.items() if k != 'mask'} for d in items]).encode())
+                        for d in items:
+                            conn.send_bytes(np.packbits(d['mask']).tobytes())
+                        if os.environ.get('RT758_MASK_LOG'):
+                            with open(os.environ['RT758_MASK_LOG'], 'a') as log:
+                                log.write(json.dumps({'backend':segmenter.name, 'h':head['h'], 'w':head['w'], 'ms':elapsed,
+                                    'count':len(items), 'sources':[d.get('source',segmenter.name) for d in items]})+'\n')
                 except EOFError:
                     pass
 

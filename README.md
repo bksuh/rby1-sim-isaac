@@ -1,3 +1,5 @@
+> Astra 독립 포팅의 실행·가중치·검증 안내: [README_ASTRA.md](README_ASTRA.md)
+
 # RBY1 비주얼 서보잉 pick & place (Isaac Sim)
 
 Rainbow Robotics **RB-Y1**을 NVIDIA Isaac Sim에서 카메라만 보고 상자를 집어서 원하는 위치에 내려놓게 만든 프로젝트야. DGIST *Intelligent Robot Manipulation* 수업의 카메라-로봇 캘리브레이션, 포즈 추정, 비주얼 서보잉 과제를 RBY1 시뮬레이터 위에서 해보려고 [RainbowRobotics/rby1-sim-isaac](https://github.com/RainbowRobotics/rby1-sim-isaac)를 fork해서 만들었어. 시뮬레이터 본체와 SDK 연동은 upstream 그대로고, 이 fork가 얹은 것만 아래에 적었어. (upstream README는 [docs/UPSTREAM_README.md](docs/UPSTREAM_README.md)에 그대로 있어.)

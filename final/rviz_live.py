@@ -6,6 +6,8 @@ import os
 import numpy as np
 
 PATH = os.environ.get("RT758_RVIZ_LIVE", "/tmp/rt758_dev/live.json")
+MV_STATUS = None
+EST_STATUS = None
 
 
 def write(**kw):
@@ -45,7 +47,12 @@ def truth(names=None):
 def snapshot(bench, est=None, note=None, targets=None, labels=None):
     """Joints and true part poses now; est {name: 4x4} (drawn green), targets {label: 4x4} (part outlines where a part should go), note (text over the robot)."""
     import skills
-    kw = {"q": dict(zip(bench.names, [float(v) for v in bench.arm.get_joint_positions()[0]])), "parts": truth(),
+    # RViz's robot and blue/yellow parts both depict physical ground truth.
+    # Encoder adapters replace instance methods; call the class method here
+    # only for display, so injected encoder offsets cannot deform that overlay.
+    physical_get = getattr(type(bench.arm),'get_joint_positions',None)
+    visual_q = physical_get(bench.arm) if physical_get is not None else bench.arm.get_joint_positions()
+    kw = {"q": dict(zip(bench.names, [float(v) for v in visual_q[0]])), "parts": truth(),
           "slots": {k: [x, y, skills.BIN_FLOOR] for k, (x, y) in skills.SLOTS.items()}}
     if est is not None:
         kw["est"] = {k: np.asarray(v).tolist() for k, v in est.items()}
@@ -55,7 +62,19 @@ def snapshot(bench, est=None, note=None, targets=None, labels=None):
         kw["labels"] = labels
     if targets is not None:
         kw["targets"] = {k: np.asarray(v).tolist() for k, v in targets.items()}
+    if MV_STATUS is not None:
+        kw["mv_hud"] = MV_STATUS()
+    if EST_STATUS is not None:
+        kw.update(EST_STATUS())
     write(**kw)
+    # Output-only diagnostics for controlled comparisons. Never consumed by the
+    # policy, pose estimator, classifier, or trajectory planner.
+    audit = os.environ.get('RT758_POSE_AUDIT')
+    if audit:
+        import time
+        with open(audit, 'a') as f:
+            f.write(json.dumps({'wall':time.time(), 'ticks':bench.ticks, **kw},
+                default=lambda o:np.asarray(o).tolist())+'\n')
 
 
 def cloud(depth, rgb, K, T_cam, step=4, zmax=1.5):

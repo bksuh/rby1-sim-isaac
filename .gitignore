@@ -42,3 +42,15 @@ final/.abort
 /*.mp4
 final/models/
 final/*.pt
+
+# Local Astra assets and runtime
+/runtime/
+/models/
+/third_party/
+/.venv*/
+/runs/
+__pycache__/
+
+# Local tool state and linked environments (round14 release)
+ruvector.db
+/.venv*

@@ -26,15 +26,23 @@ def main():
     os.environ.setdefault("ISAAC_ROOT", "/isaac-sim")
     jobs = Path(args.out) / "jobs"
     jobs.mkdir(parents=True, exist_ok=True)
-    for f in jobs.glob("*.running"):
-        f.unlink()
+    import job_control
+    job_control.recover_interrupted(jobs)
     live = Path(args.out) / "live"
     if not args.headless:
         dev_run.start_dashboard(live)
     scene = __import__("_2_scene")
     app = scene.launch(args.headless)
+    import turbo_dynamics
     bench = scene.Bench(app, seed=1)
+    import camera_preview
+    camera_preview.install(bench)
+    dynamics = turbo_dynamics.apply(bench)
+    print('TURBO DYNAMICS '+json.dumps(dynamics), flush=True)
     print(f"dev server ready: submit with python3 final/dev_job.py POLICY.py --seed N   (jobs folder {jobs})", flush=True)
+    import rviz_live
+    rviz_live.snapshot(bench, note="ready; GT meshes blue/yellow, perception green")
+    Path(args.out, "ready.json").write_text(json.dumps({"pid": os.getpid(), "seed":1, "dynamics": dynamics}))
     while app.is_running():
         pending = sorted(jobs.glob("*.json"))
         if not pending:
@@ -48,6 +56,9 @@ def main():
         if job.get("type") == "bench":                   # a bench script (e.g. datagen.py): run(bench, job) -> text, the file re-imported every job so edits apply
             print(f"job {job_file.stem}: bench script {Path(job['module']).name}", flush=True)
             try:
+                from omni.ext._impl.stat_cache import reset_stat_cache
+                reset_stat_cache()
+                importlib.invalidate_caches()
                 spec = importlib.util.spec_from_file_location("bench_script", job["module"])
                 mod = importlib.util.module_from_spec(spec)
                 spec.loader.exec_module(mod)

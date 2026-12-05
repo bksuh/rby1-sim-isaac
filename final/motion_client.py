@@ -5,6 +5,7 @@ import pickle
 import subprocess
 import time
 from multiprocessing.connection import Client
+import astra_config
 
 SOCK = os.environ.get("RT758_MOTION_SOCK", "/tmp/rt758_motion.sock")
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -19,8 +20,8 @@ def start():
     keep = ("HOME", "USER", "PATH", "DISPLAY", "LANG")
     env = {k: os.environ[k] for k in keep if k in os.environ}
     env.update(PYTHONPATH=f"{RT758}/sim:{HERE}", RT758=RT758)
-    _proc = subprocess.Popen(["/isaac-sim/python.sh", os.path.join(HERE, "motion_server.py"), SOCK], env=env, start_new_session=True,
-                             stdout=open("/tmp/rt758_motion.log", "w"), stderr=subprocess.STDOUT)
+    _proc = subprocess.Popen([os.environ["RT758_MOTION_PYTHON"], os.path.join(HERE, "motion_server.py"), SOCK], env=env,
+                             stdout=open(astra_config.OUT / "motion.log", "w"), stderr=subprocess.STDOUT)
 
 
 def _connect():
@@ -33,13 +34,17 @@ def _connect():
 def call(fn, *args, wait=60.0, **kw):
     conn, t0 = _connect(), time.time()
     while conn is None:
+        if _proc is not None and _proc.poll() is not None:
+            raise RuntimeError(f"motion server exited ({_proc.returncode}); see {astra_config.OUT / 'motion.log'}")
         start()
         if time.time() - t0 > wait:
-            raise RuntimeError("motion server did not come up (see /tmp/rt758_motion.log)")
+            raise RuntimeError(f"motion server did not come up; see {astra_config.OUT / 'motion.log'}")
         time.sleep(0.2)
         conn = _connect()
     with conn:
         conn.send_bytes(pickle.dumps((fn, args, kw)))
+        if not conn.poll(wait):
+            raise TimeoutError(f'motion request timed out: {fn}')
         status, res = pickle.loads(conn.recv_bytes())
     if status != "ok":
         raise RuntimeError("motion server: " + res)

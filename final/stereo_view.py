@@ -57,4 +57,6 @@ def capture(bench, q_set=None, cam="head"):
     left, right = (np.ascontiguousarray(c.get_rgba()[:, :, :3]) for c in cams)
     gt = np.asarray(cams[0].get_depth(), np.float32)                     # read off the annotator now (get_current_frame() held a stale frame)
     K = np.asarray(cams[0].get_intrinsics_matrix(), float)
-    return left, right, gt, K, kin.camera_pose(cam, q)
+    import calibration_mv
+    T_cam, _ = calibration_mv.observed_camera(cam, left, K, q)
+    return left, right, gt, K, T_cam

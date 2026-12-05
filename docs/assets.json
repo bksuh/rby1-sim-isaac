@@ -1,0 +1,19 @@
+{
+  "upstream": "ac61040fbdfb1f94a74c0820c2a9848a80a97113",
+  "course_source": "/home/bksuh/Desktop/bksuh/repos/RT758-RBY1-Assembly",
+  "course_commit": "c3c11a96c0d71d93dffafd2541d3e46d84373543",
+  "rig_source": "final/rviz/stereo.json",
+  "rig_note": "External colleague simulator absent; course simulator reconstructed using published camera metadata and socketflow physics settings.",
+  "files": {
+    "final/models/part_net.pt": "9dab890f69772596c359874075d514df4a0f27db06ad26aa97af260bf6a36a4b",
+    "final/models/part_net_bin.pt": "b1639f30d28165a2815507f52c140971665c107d876dcf34117256b01ffcdff4",
+    "final/models/part_net_held.pt": "c8c7b490bb889a9a7c308c2c027a878264e45c099ec8cc3b26c25bc2f9a22fd8",
+    "final/models/yolo_shape.pt": "08746505fdd0695a1a6682133990ee888493d143d21c7a2a92b98a3882b70fe2",
+    "models/fast_foundationstereo/c_fast_foundationstereo_480x640_fp16.engine": "2a7136242548efd7003ce5d4cadf5262984b06d487e8e97bf8f035f37cbe2d95",
+    "models/fp_trt/refiner_fp16.engine": "4069646a8dbec13be10aa00b7188ea7ca964827381f536af2715b6839a55fd53",
+    "models/fp_trt/scorer_fp16.engine": "1263cc5c9d01bc7e546fe5282f7e523120550de37ec36d87ed6957a1325b1e83",
+    "models/fa_multiview.pt": "10661e83ae081aa65c8d78b8376d299fcce52fa2c881a2d8fc4f4cba9ade0b5b",
+    "models/efficientvit/l0.pt": "c4f994b01a16d48bcf2fbbb089448cfbf58fae5811edfa8113c953b8b8cc64b8",
+    "models/fast_foundationstereo/c_fast_foundationstereo_960x1280.engine": "0cecddade713e3587eeae3e56896bbe8f0d901ce1abf0057ed304af47c2bc5cb"
+  }
+}

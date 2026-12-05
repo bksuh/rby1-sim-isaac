@@ -17,6 +17,61 @@ TOP_PADS = {"peg": 0.028, "socket": 0.029}        # face-up top grasp: pad centr
 MID = {"peg": 0.0105, "socket": 0.0195}           # part on its side: pads across the middle of the plate / body
 
 
+def gap_holds(fingers, width):
+    """Width evidence, including asymmetric contact; not proof of contact."""
+    f = np.abs(np.asarray(fingers,float))
+    return bool(f.shape == (2,) and np.isfinite(f).all() and np.isfinite(width)
+                and width > 0 and width - .006 <= f.sum() <= width + .008)
+
+
+def finger_center(fingers):
+    # Finger 1 closes from hand +x, despite its negative joint coordinate.
+    a, b = np.abs(np.asarray(fingers,float))
+    return float((a-b)/2)
+
+
+def recenter_held(held, fingers, center_z=0.):
+    """Translate only along hand x, aligning the grip-section centre to jaws.
+
+    The part origin is on its back face. Account for its rotated centre before
+    shifting; setting origin.x directly would be wrong for a tilted part.
+    """
+    result = np.array(held,float,copy=True)
+    center_x = (result @ np.array([0.,0.,center_z,1.]))[0]
+    result[0,3] += finger_center(fingers)-center_x
+    return result
+
+
+def handover_receiver(T_part, axis, side, mid, standoff=0.):
+    """Receiver closes on the unused side pair, enters normal to the end face.
+
+    Both wait and grasp frames follow the actual held estimate, rather than a
+    fixed world-axis approximation. No extra waypoint or dwell is introduced.
+    """
+    T_part = np.asarray(T_part,float)
+    tool = T_part[:3,2].copy()
+    hint = np.array([0.,1. if side == 'right' else -1.,0.])
+    if tool @ hint < 0:
+        tool *= -1
+    closing = T_part[:3,0 if axis == 'x' else 1].copy()
+    if closing[2] < 0:
+        closing *= -1
+    pads = (T_part @ np.array([0.,0.,mid,1.]))[:3]
+    return _ee(closing,tool,pads,standoff)
+
+
+def handover_approach(measured, held, giver, receiver, axis, mid, ee_pose):
+    """Use one measured joint snapshot for the start, held box and receiving goal.
+
+    The giving wrist can lag its previous command even when its position has
+    arrived. Hold that measured pose while the receiver approaches; never aim
+    at the measured part while checking a box attached to the old command.
+    """
+    q = dict(measured)
+    T_part = ee_pose(giver,q) @ np.asarray(held)
+    return q,T_part,handover_receiver(T_part,axis,receiver,mid)
+
+
 def _ee(closing, tool, pads, standoff):
     """ee pose whose x is the closing axis, tool (-z of the ee) along `tool`, finger pads at `pads`."""
     z = -tool

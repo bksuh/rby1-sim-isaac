@@ -10,7 +10,7 @@
 
         <visual>
             <geometry>
-                <mesh filename="file:///home/hyoseok/rt758-assembly/sim/robot/meshes/base.dae" />
+                <mesh filename="file:///home/bksuh/Desktop/bksuh/repos/robot_control/rby1_course_astra/runtime/course/sim/robot/meshes/base.dae" />
             </geometry>
         </visual>
     </link>
@@ -24,7 +24,7 @@
 
         <visual>
             <geometry>
-                <mesh filename="file:///home/hyoseok/rt758-assembly/sim/robot/meshes/WHEEL.dae" />
+                <mesh filename="file:///home/bksuh/Desktop/bksuh/repos/robot_control/rby1_course_astra/runtime/course/sim/robot/meshes/WHEEL.dae" />
             </geometry>
         </visual>
     </link>
@@ -38,7 +38,7 @@
 
         <visual>
             <geometry>
-                <mesh filename="file:///home/hyoseok/rt758-assembly/sim/robot/meshes/WHEEL.dae" />
+                <mesh filename="file:///home/bksuh/Desktop/bksuh/repos/robot_control/rby1_course_astra/runtime/course/sim/robot/meshes/WHEEL.dae" />
             </geometry>
         </visual>
     </link>
@@ -52,7 +52,7 @@
 
         <visual>
             <geometry>
-                <mesh filename="file:///home/hyoseok/rt758-assembly/sim/robot/meshes/LINK_1.dae" />
+                <mesh filename="file:///home/bksuh/Desktop/bksuh/repos/robot_control/rby1_course_astra/runtime/course/sim/robot/meshes/LINK_1.dae" />
             </geometry>
         </visual>
 
@@ -67,7 +67,7 @@
 
         <visual>
             <geometry>
-                <mesh filename="file:///home/hyoseok/rt758-assembly/sim/robot/meshes/LINK_2.dae" />
+                <mesh filename="file:///home/bksuh/Desktop/bksuh/repos/robot_control/rby1_course_astra/runtime/course/sim/robot/meshes/LINK_2.dae" />
             </geometry>
         </visual>
 
@@ -82,7 +82,7 @@
 
         <visual>
             <geometry>
-                <mesh filename="file:///home/hyoseok/rt758-assembly/sim/robot/meshes/LINK_3.dae" />
+                <mesh filename="file:///home/bksuh/Desktop/bksuh/repos/robot_control/rby1_course_astra/runtime/course/sim/robot/meshes/LINK_3.dae" />
             </geometry>
         </visual>
 
@@ -97,7 +97,7 @@
 
         <visual>
             <geometry>
-                <mesh filename="file:///home/hyoseok/rt758-assembly/sim/robot/meshes/LINK_4.dae" />
+                <mesh filename="file:///home/bksuh/Desktop/bksuh/repos/robot_control/rby1_course_astra/runtime/course/sim/robot/meshes/LINK_4.dae" />
             </geometry>
         </visual>
     </link>
@@ -111,7 +111,7 @@
 
         <visual>
             <geometry>
-                <mesh filename="file:///home/hyoseok/rt758-assembly/sim/robot/meshes/LINK_5.dae" />
+                <mesh filename="file:///home/bksuh/Desktop/bksuh/repos/robot_control/rby1_course_astra/runtime/course/sim/robot/meshes/LINK_5.dae" />
             </geometry>
         </visual>
 
@@ -127,7 +127,7 @@
 
         <visual>
             <geometry>
-                <mesh filename="file:///home/hyoseok/rt758-assembly/sim/robot/meshes/LINK_6.dae" />
+                <mesh filename="file:///home/bksuh/Desktop/bksuh/repos/robot_control/rby1_course_astra/runtime/course/sim/robot/meshes/LINK_6.dae" />
             </geometry>
         </visual>
 
@@ -142,7 +142,7 @@
 
         <visual>
             <geometry>
-                <mesh filename="file:///home/hyoseok/rt758-assembly/sim/robot/meshes/LINK_7.dae" />
+                <mesh filename="file:///home/bksuh/Desktop/bksuh/repos/robot_control/rby1_course_astra/runtime/course/sim/robot/meshes/LINK_7.dae" />
             </geometry>
         </visual>
 
@@ -157,7 +157,7 @@
 
         <visual>
             <geometry>
-                <mesh filename="file:///home/hyoseok/rt758-assembly/sim/robot/meshes/LINK_8.dae" />
+                <mesh filename="file:///home/bksuh/Desktop/bksuh/repos/robot_control/rby1_course_astra/runtime/course/sim/robot/meshes/LINK_8.dae" />
             </geometry>
         </visual>
 
@@ -172,7 +172,7 @@
 
         <visual>
             <geometry>
-                <mesh filename="file:///home/hyoseok/rt758-assembly/sim/robot/meshes/LINK_9.dae" />
+                <mesh filename="file:///home/bksuh/Desktop/bksuh/repos/robot_control/rby1_course_astra/runtime/course/sim/robot/meshes/LINK_9.dae" />
             </geometry>
         </visual>
 
@@ -187,7 +187,7 @@
 
         <visual>
             <geometry>
-                <mesh filename="file:///home/hyoseok/rt758-assembly/sim/robot/meshes/LINK_10.dae" />
+                <mesh filename="file:///home/bksuh/Desktop/bksuh/repos/robot_control/rby1_course_astra/runtime/course/sim/robot/meshes/LINK_10.dae" />
             </geometry>
         </visual>
 
@@ -202,7 +202,7 @@
 
         <visual>
             <geometry>
-                <mesh filename="file:///home/hyoseok/rt758-assembly/sim/robot/meshes/LINK_11.dae" />
+                <mesh filename="file:///home/bksuh/Desktop/bksuh/repos/robot_control/rby1_course_astra/runtime/course/sim/robot/meshes/LINK_11.dae" />
             </geometry>
         </visual>
 
@@ -217,7 +217,7 @@
 
         <visual>
             <geometry>
-                <mesh filename="file:///home/hyoseok/rt758-assembly/sim/robot/meshes/LINK_12.dae" />
+                <mesh filename="file:///home/bksuh/Desktop/bksuh/repos/robot_control/rby1_course_astra/runtime/course/sim/robot/meshes/LINK_12.dae" />
             </geometry>
         </visual>
 
@@ -232,7 +232,7 @@
 
         <visual>
             <geometry>
-                <mesh filename="file:///home/hyoseok/rt758-assembly/sim/robot/meshes/LINK_13.dae" />
+                <mesh filename="file:///home/bksuh/Desktop/bksuh/repos/robot_control/rby1_course_astra/runtime/course/sim/robot/meshes/LINK_13.dae" />
             </geometry>
         </visual>
     </link>
@@ -246,7 +246,7 @@
 
         <visual>
             <geometry>
-                <mesh filename="file:///home/hyoseok/rt758-assembly/sim/robot/meshes/LINK_14.dae" />
+                <mesh filename="file:///home/bksuh/Desktop/bksuh/repos/robot_control/rby1_course_astra/runtime/course/sim/robot/meshes/LINK_14.dae" />
             </geometry>
         </visual>
 
@@ -261,7 +261,7 @@
 
         <visual>
             <geometry>
-                <mesh filename="file:///home/hyoseok/rt758-assembly/sim/robot/meshes/LINK_15.dae" />
+                <mesh filename="file:///home/bksuh/Desktop/bksuh/repos/robot_control/rby1_course_astra/runtime/course/sim/robot/meshes/LINK_15.dae" />
             </geometry>
         </visual>
 
@@ -276,7 +276,7 @@
 
         <visual>
             <geometry>
-                <mesh filename="file:///home/hyoseok/rt758-assembly/sim/robot/meshes/LINK_16.dae" />
+                <mesh filename="file:///home/bksuh/Desktop/bksuh/repos/robot_control/rby1_course_astra/runtime/course/sim/robot/meshes/LINK_16.dae" />
             </geometry>
         </visual>
 
@@ -291,7 +291,7 @@
 
         <visual>
             <geometry>
-                <mesh filename="file:///home/hyoseok/rt758-assembly/sim/robot/meshes/LINK_17.dae" />
+                <mesh filename="file:///home/bksuh/Desktop/bksuh/repos/robot_control/rby1_course_astra/runtime/course/sim/robot/meshes/LINK_17.dae" />
             </geometry>
         </visual>
 
@@ -306,7 +306,7 @@
 
         <visual>
             <geometry>
-                <mesh filename="file:///home/hyoseok/rt758-assembly/sim/robot/meshes/LINK_18.dae" />
+                <mesh filename="file:///home/bksuh/Desktop/bksuh/repos/robot_control/rby1_course_astra/runtime/course/sim/robot/meshes/LINK_18.dae" />
             </geometry>
         </visual>
 
@@ -321,7 +321,7 @@
 
         <visual>
             <geometry>
-                <mesh filename="file:///home/hyoseok/rt758-assembly/sim/robot/meshes/LINK_19.dae" />
+                <mesh filename="file:///home/bksuh/Desktop/bksuh/repos/robot_control/rby1_course_astra/runtime/course/sim/robot/meshes/LINK_19.dae" />
             </geometry>
         </visual>
 
@@ -336,7 +336,7 @@
 
         <visual>
             <geometry>
-                <mesh filename="file:///home/hyoseok/rt758-assembly/sim/robot/meshes/LINK_20.dae" />
+                <mesh filename="file:///home/bksuh/Desktop/bksuh/repos/robot_control/rby1_course_astra/runtime/course/sim/robot/meshes/LINK_20.dae" />
             </geometry>
         </visual>
     </link>
@@ -350,7 +350,7 @@
 
         <visual>
             <geometry>
-                <mesh filename="file:///home/hyoseok/rt758-assembly/sim/robot/meshes/FT_SENSOR_R.dae" />
+                <mesh filename="file:///home/bksuh/Desktop/bksuh/repos/robot_control/rby1_course_astra/runtime/course/sim/robot/meshes/FT_SENSOR_R.dae" />
             </geometry>
         </visual>
     </link>
@@ -364,7 +364,7 @@
 
         <visual>
             <geometry>
-                <mesh filename="file:///home/hyoseok/rt758-assembly/sim/robot/meshes/FT_SENSOR_L.dae" />
+                <mesh filename="file:///home/bksuh/Desktop/bksuh/repos/robot_control/rby1_course_astra/runtime/course/sim/robot/meshes/FT_SENSOR_L.dae" />
             </geometry>
         </visual>
     </link>
@@ -378,7 +378,7 @@
 
         <visual>
             <geometry>
-                <mesh filename="file:///home/hyoseok/rt758-assembly/sim/robot/meshes/EE_BODY.dae" />
+                <mesh filename="file:///home/bksuh/Desktop/bksuh/repos/robot_control/rby1_course_astra/runtime/course/sim/robot/meshes/EE_BODY.dae" />
             </geometry>
         </visual>
     </link>
@@ -392,7 +392,7 @@
 
         <visual>
             <geometry>
-                <mesh filename="file:///home/hyoseok/rt758-assembly/sim/robot/meshes/EE_FINGER.dae" />
+                <mesh filename="file:///home/bksuh/Desktop/bksuh/repos/robot_control/rby1_course_astra/runtime/course/sim/robot/meshes/EE_FINGER.dae" />
             </geometry>
         </visual>
     </link>
@@ -406,7 +406,7 @@
 
         <visual>
             <geometry>
-                <mesh filename="file:///home/hyoseok/rt758-assembly/sim/robot/meshes/EE_FINGER.dae" />
+                <mesh filename="file:///home/bksuh/Desktop/bksuh/repos/robot_control/rby1_course_astra/runtime/course/sim/robot/meshes/EE_FINGER.dae" />
             </geometry>
         </visual>
     </link>
@@ -420,7 +420,7 @@
 
         <visual>
             <geometry>
-                <mesh filename="file:///home/hyoseok/rt758-assembly/sim/robot/meshes/EE_BODY.dae" />
+                <mesh filename="file:///home/bksuh/Desktop/bksuh/repos/robot_control/rby1_course_astra/runtime/course/sim/robot/meshes/EE_BODY.dae" />
             </geometry>
         </visual>
     </link>
@@ -434,7 +434,7 @@
 
         <visual>
             <geometry>
-                <mesh filename="file:///home/hyoseok/rt758-assembly/sim/robot/meshes/EE_FINGER.dae" />
+                <mesh filename="file:///home/bksuh/Desktop/bksuh/repos/robot_control/rby1_course_astra/runtime/course/sim/robot/meshes/EE_FINGER.dae" />
             </geometry>
         </visual>
     </link>
@@ -448,7 +448,7 @@
 
         <visual>
             <geometry>
-                <mesh filename="file:///home/hyoseok/rt758-assembly/sim/robot/meshes/EE_FINGER.dae" />
+                <mesh filename="file:///home/bksuh/Desktop/bksuh/repos/robot_control/rby1_course_astra/runtime/course/sim/robot/meshes/EE_FINGER.dae" />
             </geometry>
         </visual>
     </link>
@@ -462,7 +462,7 @@
 
         <visual>
             <geometry>
-                <mesh filename="file:///home/hyoseok/rt758-assembly/sim/robot/meshes/PAN_TILT_1.dae" />
+                <mesh filename="file:///home/bksuh/Desktop/bksuh/repos/robot_control/rby1_course_astra/runtime/course/sim/robot/meshes/PAN_TILT_1.dae" />
             </geometry>
         </visual>
     </link>
@@ -476,7 +476,7 @@
 
         <visual>
             <geometry>
-                <mesh filename="file:///home/hyoseok/rt758-assembly/sim/robot/meshes/PAN_TILT_2.dae" />
+                <mesh filename="file:///home/bksuh/Desktop/bksuh/repos/robot_control/rby1_course_astra/runtime/course/sim/robot/meshes/PAN_TILT_2.dae" />
             </geometry>
         </visual>
     </link>
@@ -490,7 +490,7 @@
 
         <visual>
             <geometry>
-                <mesh filename="file:///home/hyoseok/rt758-assembly/sim/robot/meshes/PAN_TILT_3.dae" />
+                <mesh filename="file:///home/bksuh/Desktop/bksuh/repos/robot_control/rby1_course_astra/runtime/course/sim/robot/meshes/PAN_TILT_3.dae" />
             </geometry>
         </visual>
     </link>

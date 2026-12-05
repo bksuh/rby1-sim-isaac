@@ -1,18 +1,21 @@
 """Shared helpers for bench scripts (the dev server's bench): joint driving with sag compensation, settling, spline playback with RViz path ribbons,
 planner calls that keep the simulator stepping, cuRobo free-space moves, obstacles from the parts' poses. One Kit per bench run."""
 import pathlib
+from contextlib import contextmanager
 import threading
 import time
 
 import numpy as np
 from scipy.spatial.transform import Rotation
+import motion_profile as profile
+import job_control
 
 
 ABORT = pathlib.Path(__file__).with_name(".abort")   # touch this file to stop the running bench job at its next step
 
 
 class Kit:
-    VMAX = 2.0                                                         # joint speed limit of every played spline [rad/s] (was 1.0)
+    VMAX = profile.ARM_V
     def __init__(self, bench, out):
         import ik
         import robot as RB
@@ -26,45 +29,139 @@ class Kit:
         self.note = ""
         self.cu_ms, self.blocked = [], []
         self.waited = {}                                               # seconds the robot stood waiting for a computation, per step (kit.note)
+        self.compute_calls = {}
+        import curobo_client
+        self.scene_counts_start = curobo_client.scene_counts()
+        self.loaded_sides = lambda: set()
+        self.precision_sides = set()
+        self.bin_exit_arms = set()
+        self.socket_phase = False    # enabled by socketflow until the peg phase
+        self.limit_based_timing = False  # omit caller duration floors; retain finite motion caps
+        self.frame_hook = None
+        self.head_gaze = None
+        self._last_target = None
         ABORT.unlink(missing_ok=True)
 
     def check(self):
+        try:
+            job_control.check(self.note,getattr(self.bench,'ticks',None))
+        except job_control.JobCancelled:
+            self.bench.arm.set_joint_position_targets(self.bench.arm.get_joint_positions())
+            raise
         if ABORT.exists():
             ABORT.unlink(missing_ok=True)
             raise RuntimeError("aborted (.abort)")
 
+    def snapshot(self):
+        hook = getattr(self, 'frame_hook', None)
+        if hook is not None:
+            hook(self.bench)
+        self.rviz.snapshot(self.bench, note=self.note)
+
     # ---- basics
     def opened(self, side):
         a, b = self.RB.FINGERS[side]
-        return {a: -0.05, b: 0.05}
+        return {a: -0.049, b: 0.049}  # Turbo's settled-open gap: 98 mm.
 
     def closed(self, side, width):
         a, b = self.RB.FINGERS[side]
         return {a: -(width / 2 - 0.015), b: width / 2 - 0.015}
 
+    # Encoder offsets estimated by calibration_mv are removed here, once: everything above this
+    # boundary (IK, FK, held parts, cuRobo, camera poses from kit joints) works in corrected joints.
+    # Code that reads the articulation directly (stereo_view, head_observer) gets raw encoder
+    # values and corrects them itself through calibration_mv.camera_frames.
+    @staticmethod
+    def _bias():
+        import calibration_mv
+        return calibration_mv.BIAS
+
     def q_now(self):
-        return dict(zip(self.names, [float(v) for v in self.bench.arm.get_joint_positions()[0]]))
+        b = self._bias()
+        return {n: float(v) - b.get(n, 0.0) for n, v in zip(self.names, self.bench.arm.get_joint_positions()[0])}
 
     def true_T(self, n):
         return np.array(self.rviz.truth([n])[n])
 
     def _target(self, qq):
-        self.bench.arm.set_joint_position_targets(np.array([qq.get(n, self.bench.home[i]) + self.comp.get(n, 0.0) for i, n in enumerate(self.names)],
-                                                           np.float32)[None])
+        self._last_target = dict(qq)
+        gaze = getattr(self,'head_gaze',None)
+        if gaze is not None:
+            qq = {**qq,**gaze.command(self.q_now,self.bench.world.current_time)}
+        b = self._bias()
+        target = np.array([qq.get(n, self.bench.home[i]) + self.comp.get(n, 0.0) + b.get(n, 0.0) for i, n in enumerate(self.names)],np.float32)
+        self.bench.arm.set_joint_position_targets(target[None])
+        trace = getattr(self,'finger_trace',None)
+        if trace is not None:
+            trace.command(target)
 
     def drive(self, q_from, q_to, ticks, learn=0.0, ease=True):
+        trace = getattr(self,'finger_trace',None)
+        if trace is not None and any('finger' in n and abs(v-q_from.get(n,v))>1e-8 for n,v in q_to.items()):
+            with trace.window(q_to):
+                return self._drive(q_from,q_to,ticks,learn,ease)
+        return self._drive(q_from,q_to,ticks,learn,ease)
+
+    def _drive(self, q_from, q_to, ticks, learn=0.0, ease=True):
+        changed = [n for n in q_to if abs(q_to[n]-q_from.get(n, q_to[n])) > 1e-8]
+        fingers_only = bool(changed) and all('finger' in n for n in changed)
+        if (getattr(self,'socket_phase',False) or getattr(self,'limit_based_timing',False)) and changed and not fingers_only:
+            ticks = 1  # arm/head motion is timed by its finite limits, not a caller's arbitrary tick floor
+        moving_fingers = []
+        if fingers_only:
+            measured = self.q_now()
+            q_from = {**q_from, **{n: measured[n] for n in changed}}
+            seconds = 0.
+            for side, pair in self.RB.FINGERS.items():
+                if not any(n in changed for n in pair):
+                    continue
+                before = sum(abs(q_from[n]) for n in pair)
+                after = sum(abs(q_to[n]) for n in pair)
+                opening = after > before
+                seconds = max(seconds, .15 if opening else .22, abs(after-before)/profile.GAP_RATE)
+                moving_fingers.append((pair, opening, after))
+            ticks = max(ticks, int(np.ceil(seconds*120)))
+        if changed:
+            v, a = self.motion_limits()
+            points = [[q_from.get(n, q_to[n]) for n in changed], [q_to[n] for n in changed]]
+            ticks = max(ticks, int(np.ceil(profile.duration(points, changed, v, a)*120)))
+        stationary_learning = bool(learn and getattr(self,'socket_phase',False) and not changed)
+        before_hold = self.q_now() if stationary_learning else None
         for k in range(1, ticks + 1):
-            u = 0.5 - 0.5 * np.cos(np.pi * k / ticks) if ease else k / ticks
+            u = profile.smooth(k / ticks) if ease else k / ticks
             self._target({n: q_from.get(n, 0.0) + u * (q_to.get(n, q_from.get(n, 0.0)) - q_from.get(n, 0.0)) for n in set(q_from) | set(q_to)})
             self.bench.advance(1)
             self.check()
             if k % 8 == 0 or k == ticks:
                 self.bench.world.render()
-                self.rviz.snapshot(self.bench, note=self.note)
+                self.snapshot()
+        # Match Turbo's measured settling check; a timed command alone does not
+        # mean the physically speed-limited jaws have released/grasped the part.
+        for pair, opening, gap_target in moving_fingers:
+            previous = sum(abs(self.q_now()[n]) for n in pair)
+            calm = 0
+            for _ in range(int((.9 if opening else .45)*30)):
+                if opening and previous >= gap_target-.006:
+                    break
+                self.bench.advance(4)
+                self.check()
+                now = sum(abs(self.q_now()[n]) for n in pair)
+                calm = calm+1 if abs(now-previous) < (.0004 if opening else .0005) else 0
+                if calm >= (4 if opening else 3):
+                    break
+                previous = now
         qm = self.q_now()
-        for n in self.LOOP:
-            if n in q_to:
-                self.comp[n] = float(np.clip(self.comp.get(n, 0.0) + learn * (q_to[n] - qm[n]), -0.15, 0.15))
+        if learn and getattr(self,'socket_phase',False):
+            import sag_compensation
+            changes, skipped = sag_compensation.update(self.comp,q_to,before_hold,qm,self.LOOP,ticks/120,learn)
+            self.comp.update(changes)
+            if skipped and hasattr(self,'out'):
+                self.out.append('SOCKET COMP SKIP ['+self.note+']: '+', '.join(
+                    f'{n} error {np.degrees(e):+.1f} deg ({why})' for n,e,why in skipped))
+        else:
+            for n in self.LOOP:
+                if learn and n in q_to:
+                    self.comp[n] = float(np.clip(self.comp.get(n, 0.0) + learn * (q_to[n] - qm[n]), -0.15, 0.15))
         return dict(q_to)
 
     def settle(self, q, rounds=12, tol=np.radians(0.04)):
@@ -73,14 +170,14 @@ class Kit:
             if max(abs(q[n] - self.q_now()[n]) for n in self.LOOP if n in q) < tol:
                 break
 
-    def arrive(self, q, sides, tol=0.003, rounds=8):
+    def arrive(self, q, sides, tol=0.003, rounds=8, learn=0.5):
         gap = 0.0
         for _ in range(rounds):
             qm = self.q_now()
             gap = max(np.linalg.norm(self.ik.ee_pose(s, qm)[:3, 3] - self.ik.ee_pose(s, q)[:3, 3]) for s in sides)
             if gap < tol:
                 break
-            self.drive(q, q, 15, learn=0.5)
+            self.drive(q, q, 15, learn=learn)
         return gap
 
     def wait(self, fn, *args):
@@ -96,19 +193,46 @@ class Kit:
         t_wait = time.time()
         th.start()
         k = 0
-        t_r = 0.0
-        while th.is_alive():
-            self.bench.advance(1)
-            k += 1
-            if time.time() - t_r > 0.1:                                # render at most every 0.1 s while waiting
-                self.bench.world.render()
-                t_r = time.time()
+        t_r = time.time()
+        try:
+            while th.is_alive():
+                self.check()
+                gaze=getattr(self,'head_gaze',None)
+                if gaze is not None and gaze.enabled and not gaze.suspended and self._last_target is not None:
+                    self._target(self._last_target)  # head keeps tracking while existing RPCs run; arm targets stay held
+                self.bench.advance(1)
+                k += 1
+                if th.is_alive() and time.time() - t_r > 0.1:          # short RPCs need no render; keep long waits live
+                    self.bench.world.render()
+                    hook = getattr(self, 'frame_hook', None)
+                    if hook is not None:
+                        hook(self.bench)
+                    t_r = time.time()
+        except job_control.JobCancelled:
+            # Stop physics, then drain this RPC before another job reloads
+            # the shared perception/planning clients.
+            th.join()
+            raise
         key = (self.note or "?").split(":")[0] + ":" + ((self.note or "?").split(":")[1].split(" on ")[0].split(" to ")[0] if ":" in (self.note or "") else "")
-        self.waited[key] = self.waited.get(key, 0.0) + (time.time() - t_wait)
+        elapsed = time.time()-t_wait
+        self.waited[key] = self.waited.get(key, 0.0) + elapsed
+        self.record_compute('wait:'+getattr(fn,'__module__','')+'.'+getattr(fn,'__qualname__',str(fn)),elapsed)
         self.check()
         if "e" in box:
             raise box["e"]
         return box.get("r")
+
+    def solve_ik(self, side, target, q, **kwargs):
+        """Use the planner's native FK/Jacobian without rendering for each IK."""
+        import motion_client
+        started = time.perf_counter()
+        try:
+            return motion_client.call('solve_ik', side, target, q, **kwargs)
+        finally:
+            elapsed = time.perf_counter()-started
+            key = (self.note or '?').split(':')[0] + ': IK'
+            self.waited[key] = self.waited.get(key, 0.)+elapsed
+            self.record_compute('motion:solve_ik', elapsed)
 
     def wait_report(self, top=8):
         """Where the robot stood waiting for computations (IK, checks, planning, stereo), biggest first."""
@@ -116,55 +240,146 @@ class Kit:
         items = sorted(self.waited.items(), key=lambda kv: -kv[1])[:top]
         return f"waiting for computations {tot:.1f} s: " + ", ".join(f"{k.strip()} {v:.1f}" for k, v in items)
 
+    def record_compute(self, name, elapsed):
+        row = self.compute_calls.setdefault(name,{'calls':0,'seconds':0.,'max_s':0.})
+        row['calls'] += 1
+        row['seconds'] += elapsed
+        row['max_s'] = max(row['max_s'],elapsed)
+        if not hasattr(self,'compute_phases'):
+            self.compute_phases = {}
+        phase = self.compute_phases.setdefault(self.note or '?',{'calls':0,'seconds':0.})
+        phase['calls'] += 1
+        phase['seconds'] += elapsed
+
+    def save_compute_profile(self):
+        path = getattr(self.out,'path',None)
+        if path is not None:
+            job_control.atomic_json(path.with_name('compute_profile.json'),{
+                'scope':'Blocking service calls only; background inference and direct Python IK are not included',
+                'total_s':sum(r['seconds'] for r in self.compute_calls.values()),
+                'scene_cache':getattr(self,'scene_cache',{'requests':0,'reused':0}),
+                'deferred_scene':{k:v-getattr(self,'scene_counts_start',{}).get(k,0)
+                                  for k,v in __import__('curobo_client').scene_counts().items()},
+                'phases':getattr(self,'compute_phases',{}),
+                'calls':dict(sorted(self.compute_calls.items(),key=lambda row:-row[1]['seconds']))})
+
     def plan(self, fn, *args):
         """A call to the motion server (IK, checks, straight lines: milliseconds): called directly, not through wait()'s thread + stepping + rendering."""
         import motion_client
         t_ = time.time()
         r = motion_client.call(fn, *args)
         key = (self.note or "?").split(":")[0] + ": planning"
-        self.waited[key] = self.waited.get(key, 0.0) + (time.time() - t_)
+        elapsed = time.time()-t_
+        self.waited[key] = self.waited.get(key, 0.0) + elapsed
+        self.record_compute('motion:'+fn,elapsed)
         return r
 
     # ---- motion
-    def play(self, q, samples, extra):
+    @contextmanager
+    def normal_handover(self):
+        previous = getattr(self,'_handover_normal_speed',False)
+        self._handover_normal_speed = True
+        try:
+            yield
+        finally:
+            self._handover_normal_speed = previous
+
+    def motion_limits(self, held=None):
+        if self.precision_sides:
+            return profile.INSERT_V, profile.INSERT_A
+        if getattr(self,'socket_phase',False) or getattr(self,'_handover_normal_speed',False):
+            return profile.ARM_V, profile.ARM_A
+        if held or self.loaded_sides():
+            return profile.LOAD_V, profile.LOAD_A
+        return profile.ARM_V, profile.ARM_A
+
+    def _trajectory(self, q, segs, held=None, tmin=0., check=True, phase_breaks=(), normal_phases=()):
+        v, a = self.motion_limits(held)
+        if getattr(self,'limit_based_timing',False):
+            tmin = 0.
+        if getattr(self,'socket_phase',False):
+            return self.plan('trajectory',q,segs,held,v,1/60,0.,check,a,phase_breaks,normal_phases,True)
+        if normal_phases:
+            return self.plan('trajectory',q,segs,held,v,1/60,tmin,check,a,phase_breaks,normal_phases)
+        if phase_breaks:
+            return self.plan('trajectory',q,segs,held,v,1/60,tmin,check,a,phase_breaks)
+        return self.plan('trajectory', q, segs, held, v, 1/60, tmin, check, a)
+
+    def play(self, q, samples, extra, normal_speed=False):
+        trace = getattr(self,'finger_trace',None)
+        if trace is not None and any('finger' in n and abs(v-q.get(n,v))>1e-8 for n,v in extra.items()):
+            with trace.window(extra):
+                return self._play(q,samples,extra,normal_speed)
+        return self._play(q,samples,extra,normal_speed)
+
+    def _play(self, q, samples, extra, normal_speed=False):
+        if not samples:
+            return q
+        planned_seconds = len(samples)/60
+        prepared = []
+        for i, sample in enumerate(samples):
+            u = profile.smooth((i+1)/len(samples))
+            commands = {n: q.get(n, value)+u*(value-q.get(n, value)) if 'finger' in n else value for n, value in extra.items()}
+            prepared.append({**sample, **commands})
+        v, a = (profile.ARM_V,profile.ARM_A) if normal_speed else self.motion_limits()
+        samples = profile.limit_samples(q, prepared, v=v, a=a)
+        play_start = time.perf_counter()
         tgt = dict(q)
         sides = [s for s in ("left", "right") if samples and any(k.startswith(s + "_arm") for k in samples[0])]
         self.rviz.write(paths={s: [self.ik.ee_pose(s, {**q, **smp})[:3, 3].round(4).tolist() for smp in samples[::3]] for s in sides}, progress=0)
         for i, smp in enumerate(samples):
-            tgt = {**q, **smp, **extra}
+            tgt = {**q, **smp}
             self._target(tgt)
             self.bench.advance(2)
             self.check()
             if i % 4 == 3 or i == len(samples) - 1:
                 self.bench.world.render()
+                hook = getattr(self, 'frame_hook', None)
+                if hook is not None:
+                    hook(self.bench)
             if i % 8 == 7:
                 self.rviz.write(progress=i // 3)
-                self.rviz.snapshot(self.bench, note=self.note)
+                self.snapshot()
         self.rviz.write(paths={}, progress=0)
+        if getattr(self,'socket_phase',False) and hasattr(self,'out'):
+            self.out.append(f'SOCKET PLAY [{self.note}]: arm caps {v:g}/{a:g}; '
+                            f'planned {planned_seconds:.3f}s, played {len(samples)/60:.3f}s, '
+                            f'wall {time.perf_counter()-play_start:.3f}s')
+        if getattr(self,'socket_phase',False):
+            path=getattr(getattr(self,'out',None),'path',None)
+            if path is not None:
+                try:
+                    import json
+                    with path.with_name('motion_tracking.jsonl').open('a') as trace:
+                        trace.write(json.dumps({'wall':time.time(),'phase':self.note,
+                            'command':tgt,'measured':self.q_now(),'comp':dict(self.comp),
+                            'ticks':self.bench.ticks})+'\n')
+                except OSError:
+                    pass
         return tgt
 
-    def move(self, q, segs, extra, held=None, tmin=0.0):
+    def move(self, q, segs, extra, held=None, tmin=0.0, phase_breaks=(), normal_phases=()):
         """Waypoints {side: [q]} on one spline clock, collision checked; a part in the way blocks the motion (never driven into)."""
         segs = {s: w for s, w in segs.items() if w}
         if not segs:
             return q
-        tr = self.plan("trajectory", q, segs, held, self.VMAX, 1.0 / 60, tmin)
+        tr = self._trajectory(q, segs, held, tmin, phase_breaks=phase_breaks,normal_phases=normal_phases)
         if tr is not None:
-            return self.play(q, tr, extra)
+            return self.play(q, tr, extra,normal_speed=bool(normal_phases))
         hit = self.plan("last_hit")
         if ("obst_" in hit or "held_" in hit) and not self.plan("get_tight"):   # inside a part's 15 mm margin: clear by 5 mm (no real touch)? then go
             self.plan("set_tight", True)
-            tr = self.plan("trajectory", q, segs, held, self.VMAX, 1.0 / 60, tmin)
+            tr = self._trajectory(q, segs, held, tmin, phase_breaks=phase_breaks,normal_phases=normal_phases)
             self.plan("set_tight", False)
             if tr is not None:
                 self.out.append(f"   (inside the 15 mm margin of a part but clear by 5 mm: went on) [{self.note}]")
-                return self.play(q, tr, extra)
+                return self.play(q, tr, extra,normal_speed=bool(normal_phases))
             hit = self.plan("last_hit")
         if "obst_" in hit or "held_" in hit:
             self.out.append(f"   BLOCKED [{self.note}]: {hit}")
             self.blocked.append(hit)
             return q
-        return self.play(q, self.plan("trajectory", q, segs, held, self.VMAX, 1.0 / 60, tmin, False), extra)
+        return self.play(q, self._trajectory(q, segs, held, tmin, False, phase_breaks,normal_phases), extra,normal_speed=bool(normal_phases))
 
     def straight(self, q, side, A, B, extra, held=None, step=0.01, tmin=0.6):
         pth = self.plan("straight", side, q, A, B, step)
@@ -173,6 +388,25 @@ class Kit:
             return q, False
         q2 = self.move(q, {side: pth}, extra, held, tmin)
         return q2, q2 is not q                                         # blocked: not done
+
+    def slot_route(self, q, goal, held):
+        """Socket transport: checked local path first, global planning on demand."""
+        v,a = self.motion_limits(held)
+        started = time.perf_counter()
+        path = self.plan('slot_transport',q,goal,held,v,a)
+        if path is None:
+            hit = self.plan('last_hit')
+            if ('obst_' in hit or 'held_' in hit) and not self.plan('get_tight'):
+                self.plan('set_tight',True)
+                try:
+                    path = self.plan('slot_transport',q,goal,held,v,a)
+                finally:
+                    self.plan('set_tight',False)
+        if path is not None:
+            self.out.append(f'SLOT ROUTE local: full mesh/held-object check {(time.perf_counter()-started)*1000:.1f} ms; no GPU route search')
+            return path
+        self.out.append('SLOT ROUTE global fallback: '+self.plan('last_hit'))
+        return self.route(q,goal)
 
     def route(self, q, goal):
         """A cuRobo joint path from q to joint values `goal` (both arms' waypoints, not played), or None. The planner is randomised: two tries."""
@@ -188,7 +422,13 @@ class Kit:
             return None
         names_, dt_, P, ms = r
         self.cu_ms.append(ms)
-        return [{**q, **dict(zip(names_, row))} for row in P[::max(1, len(P) // 60)]] + [{**q, **dict(zip(names_, P[-1]))}]   # dense: the spline stays on the planned path
+        # cuRobo's trajectory also carries its LOCKED joints (head, torso_0/4/5, fingers, wheels) at the
+        # work.json values; copying those made the head/fingers jump on the first sample and the motion
+        # limiter then stretched the whole path ~16x. Only the joints cuRobo plans are taken.
+        planned = set(self.ARM["left"] + self.ARM["right"] + ["torso_1", "torso_2", "torso_3"])
+        cols = [i for i, n in enumerate(names_) if n in planned]
+        pick = lambda row: {names_[i]: float(row[i]) for i in cols}
+        return [{**q, **pick(row)} for row in P[::max(1, len(P) // 60)]] + [{**q, **pick(P[-1])}]   # dense: the spline stays on the planned path
 
     def cu_why(self, q):
         """DEBUG: what cuRobo's start collision is with: 'self/table' (no parts), else the parts that each alone make it collide."""
@@ -219,7 +459,7 @@ class Kit:
         if not segs:
             return q
         self.out.append("   (out of a part's margin: hands lifted)")
-        return self.play(q, self.plan("trajectory", q, segs, None, self.VMAX, 1.0 / 60, 0.4, False), {})
+        return self.play(q, self._trajectory(q, segs, None, 0.4, False), {})
 
     def traj(self, q, goal):
         """cuRobo's own time-parameterised joint trajectory q -> goal resampled at the play rate (1/60 s), or None. Two tries (the planner is randomised)."""
@@ -233,6 +473,14 @@ class Kit:
         names_, dt_, P, ms = r
         self.cu_ms.append(ms)
         P = np.asarray(P, float)
+        # cuRobo includes locked joints at its fixed WORK configuration in
+        # get_interpolated_plan(). They are not planned motion: importing a
+        # head_1 jump (e.g. .8 -> .36) can stretch a .27 s path to 63 s during
+        # acceleration limiting. Keep the controller's current locked joints.
+        active = set(self.ARM['left']+self.ARM['right']+['torso_1','torso_2','torso_3'])
+        columns = [i for i,n in enumerate(names_) if n in active]
+        names_ = [names_[i] for i in columns]
+        P = P[:,columns]
         t_src = np.arange(len(P)) * float(dt_)
         t_new = np.arange(0.0, t_src[-1] + 1e-9, 1.0 / 60)
         cols = np.stack([np.interp(t_new, t_src, P[:, j]) for j in range(P.shape[1])], 1)
@@ -243,6 +491,9 @@ class Kit:
         (a part's 15 mm margin re-checked at 5 mm); by way of home when there is no direct path; out of a part's margin first if it starts inside one."""
         import curobo_client
         import robot as RB_
+        if self.socket_phase:
+            import bin_departure
+            q = bin_departure.leave(self,q,goal,extra,held)
         v = self.wait(curobo_client.valid, [q])
         if v and not v[0]:
             q = self.escape(q)
@@ -253,8 +504,8 @@ class Kit:
         if h0 and all("obst_" not in h and "table" not in h and "held_" not in h for h in h0):   # the arm itself sagged into the body: out along the way to the goal first
             q_out = {k: q[k] + 0.15 * (goal[k] - q[k]) if k in goal else q[k] for k in q}
             self.out.append(f"   (started in a self-contact {h0[0]}: eased out towards the goal) [{self.note}]")
-            q = self.play(q, self.plan("trajectory", q, {"left": [q_out], "right": [q_out]}, None, self.VMAX, 1.0 / 60, 0.3, False), extra)
-        direct = self.plan("trajectory", q, {"left": [{**q, **goal}], "right": [{**q, **goal}]}, held, self.VMAX, 1.0 / 60, 0.0)
+            q = self.play(q, self._trajectory(q, {"left": [q_out], "right": [q_out]}, None, 0.3, False), extra)
+        direct = self._trajectory(q, {"left": [{**q, **goal}], "right": [{**q, **goal}]}, held)
         if direct is not None:                                         # a straight line in joint space is clear: the plainest motion, no detour
             return self.play(q, direct, extra), True
         smp = self.traj(q, goal)
@@ -302,7 +553,14 @@ class Kit:
         poses = {m: self.true_T(m) for m in self.PARTS}
         self._scene = (poses, list(ignore))
         self.plan("set_obstacles", poses, list(ignore))
-        self.wait(curobo_client.scene, poses, list(ignore))
+        # Socket paths use the current local mesh checker immediately. GPU
+        # scene updates coalesce until a cuRobo IK/valid/plan actually needs it.
+        response = (curobo_client.stage_scene(poses, list(ignore))
+                    if self.socket_phase else self.wait(curobo_client.scene, poses, list(ignore)))
+        if not hasattr(self,'scene_cache'):
+            self.scene_cache = {'requests':0,'reused':0}
+        self.scene_cache['requests'] += 1
+        self.scene_cache['reused'] += int(bool(response and response.get('cached')))
         show, labels = {}, {}
         for m, T in poses.items():
             if abs(T[0, 3]) > 1.5:

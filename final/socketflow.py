@@ -3,15 +3,33 @@ left slots by the left arm; when two are not in yet, a face-down socket is passe
 right slot. Picks open the fingers only a little wider than the block and check the way down against the neighbours. Pegs are not touched.
   python3 final/dev_job.py final/socketflow.py --bench --arg seed=1"""
 import importlib
+importlib.invalidate_caches()
 import json
 import os
 import pathlib
 import time
 
 import numpy as np
+import astra_config
+import fp_bridge
+import mv_client
+import calibration_mv
+from pose_geometry import fit_peg
+
+class ChangedTurnoverPose(RuntimeError):
+    """The live observation changed before closure; rebuild the whole tilt plan."""
+
+
+OUT = str(astra_config.OUT)
 
 
 def run(bench, job):
+    from contextlib import ExitStack
+    with ExitStack() as resources:
+        return _run(bench, job, resources)
+
+
+def _run(bench, job, resources):
     importlib.invalidate_caches()
     import benchkit
     import curobo_client
@@ -22,16 +40,70 @@ def run(bench, job):
     import robot as RB
     import rviz_live
     import skills
-    for m in (benchkit, curobo_client, grasp, ik, motion_client, rviz_live, skills):
+    import bin_slots
+    import placement_prefetch
+    import placement_targets
+    import placement_release
+    import socket_priority
+    importlib.reload(bin_slots)
+    importlib.reload(placement_prefetch)
+    importlib.reload(placement_targets)
+    importlib.reload(placement_release)
+    importlib.reload(socket_priority)
+    for m in (benchkit, curobo_client, grasp, ik, motion_client, rviz_live, skills, fp_bridge):
         importlib.reload(m)
     from layout import TABLE
     from scipy.spatial.transform import Rotation as R
     inv = np.linalg.inv
     seed = int(job.get("seed", 1))
-    dev_run.reset(bench, seed, test=True)
-    out = []
+    socket_axis = str(job.get('socket_axis','cnn'))
+    if socket_axis not in ('cnn','depth'):
+        raise ValueError('socket_axis must be cnn or depth')
+    box_limit, side_limit = int(job.get('box',4)), int(job.get('side',2))
+    if not (0 <= box_limit <= 5 and 0 <= side_limit <= 5):
+        raise ValueError('box and side must be integers from 0 to 5')
+    # restore() itself advances 120 settling steps. Its HOME fingers can
+    # intersect newly spawned parts, so use the existing SCAN posture for the
+    # reset's first physics step, not only for later model waits. Restore the
+    # nominal home array immediately; encoder/calibration semantics stay local.
+    names = list(bench.names)
+    HEAD = {k:v for k,v in RB.SCAN.items() if k.startswith('head')}
+    full = np.array([{**RB.WORK,**RB.SCAN,**HEAD}.get(n,bench.home[k])
+                     for k,n in enumerate(names)],np.float32)[None]
+    nominal_home = bench.home
+    try:
+        bench.home = full[0].copy()
+        dev_run.reset(bench, seed, test=True)
+    finally:
+        bench.home = nominal_home
+    # The encoder adapter is installed by reset; command the same start through
+    # that boundary before warmup and subsequent calibration observations.
+    bench.arm.set_joint_positions(full)
+    bench.arm.set_joint_position_targets(full)
+    import job_control
+    out = job_control.ProgressLog(job.get('_log_path'))
     kit = benchkit.Kit(bench, out)
-    rviz_live.write(targets={}, stations={})                           # nothing left over from earlier benches in RViz
+    resources.callback(kit.save_compute_profile)
+    if ik._pin is None and str(job.get('native_ik','1')) != '0':
+        ik.REMOTE_SOLVER = kit.solve_ik
+        resources.callback(setattr, ik, 'REMOTE_SOLVER', None)
+        out.append('SOCKET IK: native planner process; NumPy convergence rules preserved')
+    kit.limit_based_timing = True  # sockets and pegs: no arbitrary movement-duration floors
+    kit.socket_phase = True       # all socket arm motion uses the normal finite caps, even while loaded
+    import actuator_limits
+    importlib.reload(actuator_limits)
+    actuator_scope = resources.enter_context(actuator_limits.SocketVelocityLimits(
+        bench,motion_client.call,out))
+    out.append(f"SOCKET MOTION: arm {benchkit.profile.ARM_V:g} rad/s, {benchkit.profile.ARM_A:g} rad/s^2 (empty and loaded)")
+    if str(job.get('finger_trace','1')) != '0':
+        import finger_trace
+        importlib.reload(finger_trace)
+        trace_path = (pathlib.Path(job['_log_path']).with_name('finger_trace.jsonl') if job.get('_log_path') else
+                      (job_control.ACTIVE.folder/'finger_trace.jsonl' if job_control.ACTIVE else
+                       pathlib.Path(OUT)/f'finger_trace_seed{seed}_{time.time_ns()}.jsonl'))
+        kit.finger_trace = resources.enter_context(finger_trace.FingerTrace(kit,trace_path))
+    calibration_mv.reset()
+    rviz_live.write(targets={}, stations={}, placement={})             # nothing left over from earlier benches in RViz
     PEGTEST = int(job.get("pegtest", 0))                               # peg tests: four sockets set straight into the bin slots (no socket phase)
     BIN_SET = []
     if PEGTEST:
@@ -53,10 +125,14 @@ def run(bench, job):
         bench.advance(60)
         out.append("peg test: four sockets set straight into the bin slots")
     import stereo_client
+    importlib.reload(stereo_client)
     import stereo_view
     importlib.reload(stereo_view)
     import sam_client as sam_client_
     importlib.reload(sam_client_)
+    importlib.reload(mv_client)
+    import stereo_pose
+    importlib.reload(stereo_pose)
     import part_net as part_net_
     importlib.reload(part_net_)                                        # peg_mask is newer than what the simulator first loaded                                      # classify(..., model) is newer than what the simulator first loaded
     from rig import STEREO
@@ -69,8 +145,77 @@ def run(bench, job):
     import shape as shape_mod
     import stereo6d
     sam_client.start()
+    if not PEGTEST and not int(job.get('scan_only',0)):
+        kit.wait(lambda: sam_client.instances(np.zeros((8,8,3),np.uint8),prompts=(),backend='sam3'))
     GT = kit.true_T                                                    # the simulator's truth: ONLY to log how far the estimates are off
+    import axis_audit
+    importlib.reload(axis_audit)
+    axis_path = (pathlib.Path(job['_log_path']).with_name('axis_audit.jsonl') if job.get('_log_path') else
+                 (job_control.ACTIVE.folder/'axis_audit.jsonl' if job_control.ACTIVE else
+                  pathlib.Path(OUT)/f'axis_audit_seed{seed}_{time.time_ns()}.jsonl'))
+    def diagnostic_physical_joints():
+        raw=type(bench.arm).get_joint_positions(bench.arm)  # display/GT only, bypass the encoder adapter
+        return dict(zip(bench.names,map(float,raw[0])))
+    axis_log = axis_audit.AxisAudit(axis_path,out,seed,job.get('_job_id'),rviz_live.truth,diagnostic_physical_joints)
+    resources.callback(axis_log.close)
+    if job_control.ACTIVE and axis_path.parent != job_control.ACTIVE.folder:
+        link = job_control.ACTIVE.folder/'axis_audit.jsonl'
+        if not link.exists():
+            link.symlink_to(axis_path.resolve())
+    out.append(f'AXIS AUDIT: {axis_path} (signed +Z, GT diagnostics only)')
+    out.append(f'SOCKET AXIS: {socket_axis} (depth still fits position, size and resting orientation)')
     EST, HOLD, PLACED = {}, {}, set()
+    placement_previews = {}
+    pending_drop = {}  # estimated release XY, identity association only
+    initial_head_ready = [False]
+    head_fs_iters = int(job.get("head_fs_iters", 8))
+    if head_fs_iters not in (8,16,32):
+        raise ValueError("head_fs_iters must be 8, 16 or 32")
+    out.append(f"SOCKET HEAD DEPTH: FS {head_fs_iters} iterations; wrist/peg default 32")
+    import socket_retry
+    importlib.reload(socket_retry)
+    retries = socket_retry.DeferredRetries()
+    observed_at = {}
+    head_watch = None
+
+    def remember_observations(updates):
+        for update in updates:
+            name=update['name']
+            observed_at[name]=max(observed_at.get(name,float('-inf')),update['time'])
+
+    def head_checkpoint():
+        if head_watch is not None:
+            updates = head_watch.checkpoint()
+            remember_observations(updates)
+            if updates:
+                mv_client.bind_estimates(EST, HOLD)
+            return updates
+        return []
+
+    def head_touch(*names):
+        mv_client.invalidate_pose(n for n in names if n.endswith('_socket'))
+        if head_watch is not None:
+            head_watch.touch(*names)
+
+    def head_consume(*names):
+        if head_watch is not None:
+            updates = head_watch.consume(names)
+            remember_observations(updates)
+            if updates:
+                mv_client.bind_estimates(EST,HOLD)
+            return updates
+        return []
+    def defer_socket_retry(name, reason):
+        queued=retries.defer(name,time.monotonic())
+        head_touch(name)  # invalidate observations captured before release
+        head_checkpoint()
+        out.append(f'SOCKET RETRY {"DEFER" if queued else "EXHAUSTED"} {name}: {reason}; '
+                   + ('other sockets first, then a post-failure pose' if queued else 'no further grasp attempts'))
+
+    kit.loaded_sides = lambda: {value[0] for value in HOLD.values() if value is not None}
+    kit.wait(mv_client.reset)
+    rviz_live.MV_STATUS = lambda: mv_client.hud(HOLD)
+    CONSUMED = set()
     OPEN_CONF = {}                                                     # side/standing opening confidence: 1 = direct view, 0 = part_net guess
     LAST_TILT = [None]
     LAST_DROP = []                                                     # xy where the last flip_drop dropped a socket (kept in wrist_over framing)
@@ -106,14 +251,27 @@ def run(bench, job):
         fa_, fb_ = RB.FINGERS[side]
         qn_ = kit.q_now()
         f_ = (abs(qn_[fa_]), abs(qn_[fb_]))
-        return width - 0.006 < sum(f_) < width + 0.008 and max(f_) < 0.048   # the opening (both fingers: they move apart, a part off-centre stops them unevenly)
-        #                                                                     matches the part's width; neither finger left wide open
+        return grasp.gap_holds(f_,width)
 
     def finger_centre(side):
         """Where the part between the fingers sits along the closing axis (hand x), from where each finger stopped [m]."""
         fa_, fb_ = RB.FINGERS[side]
         qn_ = kit.q_now()
-        return (abs(qn_[fa_]) - abs(qn_[fb_])) / 2                       # (sign checked against the truth: finger a closes from hand +x)
+        return grasp.finger_center((qn_[fa_],qn_[fb_]))
+
+    def centre_socket(side, name, held, width):
+        """Keep existing references to held in sync: placement, handover, boxes."""
+        qm_ = kit.q_now()
+        fingers_ = [qm_[n_] for n_ in RB.FINGERS[side]]
+        if not grasp.gap_holds(fingers_,width):
+            return held
+        corrected_ = grasp.recenter_held(held,fingers_,grasp.MID['socket'])
+        delta_ = float(corrected_[0,3]-held[0,3])
+        held[:] = corrected_
+        if abs(delta_) > .0005:
+            out.append(f'   GRIP CENTRE {name} in {side}: hand x {delta_*1000:+.1f} mm correction, '
+                       f'jaw centre {grasp.finger_center(fingers_)*1000:+.1f} mm, gap {sum(abs(v_) for v_ in fingers_)*1000:.1f} mm')
+        return held
 
     def est_T(n):
         if n in HOLD:
@@ -121,6 +279,35 @@ def run(bench, job):
             return ik.ee_pose(s_, kit.q_now()) @ h_
         return EST.get(n, FAR)
     kit.true_T = est_T                                                 # every planning step reads the estimates from here on
+
+    def grasp_audit(event, side, name, target=None, plan_estimate=None):
+        """Output-only grasp diagnostics; results never feed back into control."""
+        path = os.environ.get('RT758_POSE_AUDIT')
+        try:
+            path = path.replace('poses.jsonl','grasps.jsonl') if path else str(axis_path.with_name('grasps.jsonl'))
+            record = {'event':event, 'side':side, 'name':name, 'wall':time.time(),
+                'ticks':bench.ticks, 'estimate':est_T(name), 'plan_estimate':plan_estimate,
+                'truth':rviz_live.truth(), 'ee':ik.ee_pose(side, kit.q_now()), 'target':target,
+                'fingers':{f:kit.q_now()[f] for f in RB.FINGERS[side]}}
+            with open(path,'a') as f:
+                f.write(json.dumps(record, default=lambda x:np.asarray(x).tolist())+'\n')
+        except Exception as exc:
+            out.append(f'GRASP AUDIT error (diagnostics only): {exc!r}')
+
+    def live_estimates():
+        # Recompute held transforms and remove lost objects on EVERY snapshot.
+        poses = {n: est_T(n) for n in set(EST) | set(HOLD)}
+        labels = {}
+        for n, T in poses.items():
+            xyz = ','.join(str(int(round(x*1000))) for x in T[:3,3])
+            angles = ','.join(str(int(round(a))) for a in R.from_matrix(T[:3,:3]).as_euler('xyz',degrees=True))
+            source = 'held prediction' if n in HOLD else 'last estimate'
+            labels[n] = f"{n}|({xyz})mm|rpy({angles})|{source}"
+        return {'est': poses, 'labels': labels,
+                'head_gaze':{'enabled':False} if kit.head_gaze is None else dict(kit.head_gaze.status),
+                'head_observer':{'enabled':False} if head_watch is None else dict(head_watch.status)}
+    rviz_live.EST_STATUS = live_estimates
+
 
     def wrist_over(cam, pts_xy=None):
         """The `cam` hand's wrist stereo looking straight down over the given points (default: the sockets on the table), all in the picture, the other hand
@@ -157,7 +344,26 @@ def run(bench, job):
         out.append(f"      (no {cam} wrist pose over the sockets at {np.round(c_, 3)}, {h_:.2f} m up)")
         return False
 
+    camera_budget = None
+
     def look(why, clear=None, cam="head"):
+        from contextlib import nullcontext
+        with camera_budget.require(cam) if camera_budget is not None else nullcontext():
+            return _look_with_gaze(why,clear,cam)
+
+    def _look_with_gaze(why, clear=None, cam="head"):
+        nonlocal q
+        gaze=kit.head_gaze
+        if gaze is None:
+            return _look(why,clear,cam)
+        # Explicit foreground scans own the head briefly; resume from measured
+        # joints afterwards, never from the old planned head angle.
+        with gaze.pause():
+            measured=kit.q_now()
+            q.update({n:measured[n] for n in ('head_0','head_1')})
+            return _look(why,clear,cam)
+
+    def _look(why, clear=None, cam="head"):
         """Head stereo look, no CAD fitting: FoundationStereo depth (published to RViz), SAM masks, and from each mask's points the part's pose
         directly: top height -> how it lies (39 mm flat, 66 mm on its side, 84 mm standing), the top face's min-area rectangle -> centre and yaw,
         a hole in a flat top -> opening up (else down); a side opening from the dark hole in the image. Names are only labels kept from look to look
@@ -204,210 +410,70 @@ def run(bench, job):
         if cam == "head" and max(abs(h_[k] - q[k]) for k in h_) > 0.01:
             q = kit.drive(q, {**q, **h_}, 20)
         kit.note = f"stereo: {why}"
-        left, right, _, K, T_cam = stereo_view.capture(bench, cam=cam)
-        HH_, WW_ = left.shape[:2]
-        if WW_ == 1280:                                                # the head: SAM on the half-size image
-            small = left.reshape(480, 2, 640, 2, 3).mean(axis=(1, 3)).astype(np.uint8)
-            Ks = K.copy()
-            Ks[:2] /= 2
-            Ks[:2, 2] = (K[:2, 2] + 0.5) / 2 - 0.5
-        else:                                                          # a wrist: 640 x 480 already
-            small, Ks = left, K.copy()
+        from contextlib import nullcontext
+        with head_watch.foreground() if head_watch is not None else nullcontext():
+            capture_time=time.monotonic()
+            left, right, _, K, T_cam = stereo_view.capture(bench, cam=cam)
+            meta = bench.cameras[cam].get_current_frame()
+            axis_capture = axis_log.capture(cam,'foreground',why,meta.get('rendering_time'),
+                                            float(bench.world.current_time),meta.get('rendering_frame'))
+            axis_log.frame(axis_capture,left,right,K,T_cam,EST,HOLD,PLACED,
+                           None if kit.head_gaze is None else dict(kit.head_gaze.status))
+            HH_, WW_ = left.shape[:2]
+            if WW_ == 1280:                                                # the head: SAM on the half-size image
+                small = left.reshape(480, 2, 640, 2, 3).mean(axis=(1, 3)).astype(np.uint8)
+                Ks = K.copy()
+                Ks[:2] /= 2
+                Ks[:2, 2] = (K[:2, 2] + 0.5) / 2 - 0.5
+            else:                                                          # a wrist: 640 x 480 already
+                small, Ks = left, K.copy()
 
-        from concurrent.futures import ThreadPoolExecutor             # depth and masks at the same time (the masks need only the colour image)
-        ex_ = ThreadPoolExecutor(2)
-        f_d = ex_.submit(stereo_client.depth, left, right, K, STEREO[cam])
-        f_m = ex_.submit(sam_client.parts, small)
-        if cam != "head":                                              # meanwhile the looking hand goes home: the next plans start from there
-            kit.note = f"stereo: {why}: {cam} hand home"
-            q, _ = kit.go(q, {k: RB.WORK[k] for k in kit.ARM[cam]}, {})
-        depth, inst = kit.wait(lambda: (f_d.result(), f_m.result()))
-        ex_.shutdown(wait=False)
-        rviz_live.cloud(depth, left, K, T_cam)
-        if cam == "head":                                              # free spots are chosen in the head's (wide) view: a wrist goes to look wherever they are
-            LAST_CAM[:] = [K, T_cam, left.shape[1], left.shape[0]]
-        import part_net
-        preds = kit.wait(sam_client.classify, [part_net.crop(small, d["mask"]) for d in inst])   # part_net: which way each part's mating axis points (camera frame)
-        dets = []
-        for d, pr in zip(inst, preds):
-            ax_w = T_cam[:3, :3] @ np.asarray(pr["axis"], float)
-            ax_w /= max(1e-9, np.linalg.norm(ax_w))
-            if cam != "head" and d["kind"] == "peg":                    # a wrist look is for the sockets: the pegs keep the head's estimates
-                continue
-            mk = cv2.erode(cv2.resize(d["mask"].astype(np.uint8), (WW_, HH_), interpolation=cv2.INTER_NEAREST), np.ones((5, 5), np.uint8)) > 0
-            pts = stereo6d.cloud(depth, K, T_cam, mk)
-            pts = pts[(pts[:, 2] > TABLE + 0.003) & (pts[:, 2] < TABLE + 0.15)]
-            if len(pts) < 50:
-                continue
-            z_top = float(np.percentile(pts[:, 2], 97))
-            top = pts[pts[:, 2] > z_top - 0.006]
-            (cx, cy), (w_, l_), ang = cv2.minAreaRect((top[:, :2] * 1000).astype(np.float32))
-            if d["kind"] == "peg":                                     # pegs: obstacles only (a box where it lies)
-                a_ = np.radians(ang)
-                ex = np.array([np.cos(a_), np.sin(a_), 0.0]) if w_ >= l_ else np.array([-np.sin(a_), np.cos(a_), 0.0])
-                T = np.eye(4)
-                T[:3, :3] = np.column_stack([ex, np.cross([0, 0, 1.0], ex), [0, 0, 1.0]])
-                T[:3, 3] = [cx / 1000, cy / 1000, TABLE]
-                dets.append(("peg", T, "?", pr["probs"]))
-                continue
-            # how it lies: the box's three sizes (39 / 66 / 84 mm tall) as candidates, each fitted both ways round; the best fit wins
-            h = z_top - TABLE
-            HALF = {0.039: (0.042, 0.033, 0.0195), 0.066: (0.042, 0.0195, 0.033), 0.084: (0.033, 0.0195, 0.042)}   # along (long footprint, short footprint, up)
-            ambig = (0.047 <= h <= 0.058) or (0.070 <= h <= 0.080)      # only real borderline heights get two candidates (stereo: +-3 mm)
-            Hs = sorted((0.039, 0.066, 0.084), key=lambda v_: abs(v_ - h))[:2 if ambig else 1]
-            if min(w_, l_) / 1000 < 0.048 and 0.039 in Hs and len(Hs) > 1:
-                Hs.remove(0.039)                                       # a top face under 48 mm wide is no flat socket's (84 x 66)
-            if Hs == [0.039] and h > 0.05 and abs(ax_w[2]) < 0.3:      # part_net sees the opening sideways: on its side
-                Hs = [0.066]
-            from scipy.optimize import least_squares
-            c_top = np.array([cx / 1000, cy / 1000])
-            seen_ = {0: w_ / 1000, 1: l_ / 1000}                       # the top face's extent along the rectangle's two sides
-            a0 = np.radians(ang)
-
-            def fit_box(body_, H_, c0):
-                half_ = np.array(HALF[H_])
-                w_c = (1.0 if H_ > 0.04 else 0.15) * np.sqrt(len(body_))   # standing / on its side: the top face (seen whole) fixes the centre; flat: a moderate pull
-
-                def resid(x_):
-                    cxx, cyy, yw = x_
-                    Rz = np.array([[np.cos(yw), -np.sin(yw), 0], [np.sin(yw), np.cos(yw), 0], [0, 0, 1.0]])
-                    q_ = np.abs((body_ - [cxx, cyy, TABLE + H_ / 2]) @ Rz) - half_
-                    dist = np.linalg.norm(np.maximum(q_, 0.0), axis=1) + np.minimum(q_.max(axis=1), 0.0)
-                    return np.r_[np.clip(np.abs(dist), 0, 0.008), w_c * (np.array([cxx, cyy]) - c0)]
-                out_ = []
-                for k_, yw0 in enumerate((a0, a0 + np.pi / 2)):        # both ways round
-                    r_ = least_squares(resid, [c0[0], c0[1], yw0], loss="huber", f_scale=0.003, max_nfev=60,
-                                       bounds=([c0[0] - 0.05, c0[1] - 0.05, -np.inf], [c0[0] + 0.05, c0[1] + 0.05, np.inf]))
-                    along_ex, along_ey = (seen_[0], seen_[1]) if k_ == 0 else (seen_[1], seen_[0])
-                    over = max(0.0, along_ex - 2 * half_[0] - 0.006) + max(0.0, along_ey - 2 * half_[1] - 0.006)   # seen longer than this box: wrong way round
-                    rms_ = float(np.sqrt(np.mean(r_.fun[:-2] ** 2)))
-                    # scoring the candidates (not the fit): residuals capped at 25 mm (a box 18 mm off shows), the height mismatch,
-                    # and points whose nearest box face looks away from the camera (a box slid one thickness behind its seen face)
-                    cxx, cyy, yw = r_.x
-                    Rz = np.array([[np.cos(yw), -np.sin(yw), 0], [np.sin(yw), np.cos(yw), 0], [0, 0, 1.0]])
-                    loc = (body_ - [cxx, cyy, TABLE + H_ / 2]) @ Rz
-                    q_f = np.abs(loc) - half_
-                    d_f = np.abs(np.linalg.norm(np.maximum(q_f, 0.0), axis=1) + np.minimum(q_f.max(axis=1), 0.0))
-                    score = float(np.mean(np.minimum(d_f, 0.025) ** 2))
-                    face = np.argmax(np.abs(loc) / half_, axis=1)      # the box face each point is nearest to (in the box frame)
-                    n_loc = np.zeros_like(loc)
-                    n_loc[np.arange(len(loc)), face] = np.sign(loc[np.arange(len(loc)), face])
-                    n_w = n_loc @ Rz.T
-                    back = float(np.mean(np.einsum("ij,ij->i", n_w, cam_ - body_) < 0))   # on a face turned away from the camera: cannot be seen
-                    h_err = max(0.0, abs(H_ - h) - 0.004)
-                    out_.append((score + over ** 2 + h_err ** 2 + (0.01 * back) ** 2, r_.x, rms_, H_))
-                return min(out_, key=lambda f_: f_[0])
-
-            body = pts[pts[:, 2] > TABLE + 0.008]
-            cam_ = T_cam[:3, 3]
-            best_ = min((fit_box(body, H_, c_top) for H_ in Hs), key=lambda f_: f_[0])
-            if max(w_, l_) / 1000 > 0.105 or best_[2] > 0.005:          # the mask took in a neighbour too: only the points near the top face, fitted again
-                near_ = body[np.linalg.norm(body[:, :2] - c_top, axis=1) < 0.055]
-                if len(near_) > 50:
-                    best_ = min((fit_box(near_, H_, c_top) for H_ in Hs), key=lambda f_: f_[0])
-            _, (cxx, cyy, yw), fit_rms, H = best_
-            half = HALF[H]
-            ex, ey = np.array([np.cos(yw), np.sin(yw), 0.0]), np.array([-np.sin(yw), np.cos(yw), 0.0])
-            c = np.array([cxx, cyy, 0.0])
-            T = np.eye(4)
-            if H == 0.039:                                             # flat: opening up or down
-                rel = (pts[:, :2] - c[:2]) @ np.column_stack([ex[:2], ey[:2]])
-                core = pts[(np.abs(rel[:, 0]) < 0.025) & (np.abs(rel[:, 1]) < 0.018)]
-                deep = float(np.mean(core[:, 2] < TABLE + 0.028)) if len(core) > 20 else 0.05
-                rim = pts[(np.abs(rel[:, 0]) < 0.040) & (np.abs(rel[:, 1]) < 0.031) & ~((np.abs(rel[:, 0]) < 0.025) & (np.abs(rel[:, 1]) < 0.018))]
-                fill = (len(core) / 0.0018) / max(1.0, len(rim) / 0.00316)  # point density in the middle vs the rim: a dark hole drops out of stereo
-                if (deep > 0.15 and fit_rms < 0.003) or fill < 0.5:
-                    hole, how_f = True, "hole in depth" if deep > 0.15 else "middle missing"   # a hole seen in the depth, or the middle gone (dark): open
-                elif deep < 0.02 and fit_rms < 0.003 and fill > 0.8:
-                    hole, how_f = False, "solid top"                   # a solid, filled top: sure
-                else:
-                    hole = ax_w[2] > 0 if abs(ax_w[2]) > 0.3 else deep > 0.06   # part_net decides the unclear ones
-                    how_f = "part_net"
-                gt_f = min((m for m in kit.PARTS if m.endswith("_socket")), key=lambda m: np.linalg.norm(GT(m)[:2, 3] - c[:2]))
-                if (GT(gt_f)[2, 2] > 0) != hole:
-                    out.append(f"      (flat socket at {np.round(c[:2], 3)} read {'up' if hole else 'down'} by [{how_f}: deep {deep:.2f} fill {fill:.2f} rms {fit_rms * 1000:.1f}]; truth (log only): WRONG)")
-                z = np.array([0, 0, 1.0 if hole else -1.0])
-                T[:3, :3] = np.column_stack([ex, np.cross(z, ex), z])
-                T[:3, 3] = [c[0], c[1], TABLE if hole else TABLE + 0.039]
-                rest_ = "up" if hole else "down"
-            else:                                                      # on its side (66 tall: socket y up) or standing (84 tall: socket x up)
-                up = np.array([0, 0, 1.0])
-                cands = []
-                for sgn in (1.0, -1.0):
-                    z = sgn * ey                                       # the opening axis along the short (39 mm) side of the footprint
-                    if H == 0.066:
-                        x_, y_ = ex, np.cross(z, ex)
-                        if y_ @ up < 0:
-                            x_, y_ = -ex, np.cross(z, -ex)
-                    else:
-                        y_, x_ = ex, np.cross(ex, z)
-                        if x_ @ up < 0:
-                            y_, x_ = -ex, np.cross(-ex, z)
-                    Tc = np.eye(4)
-                    Tc[:3, :3] = np.column_stack([x_, y_, z])
-                    Tc[:3, 3] = c + np.array([0, 0, TABLE + H / 2]) - 0.0195 * z
-                    cands.append(Tc)
-                pick_, how_ = None, "none"
-                dk = [scan.opening_darkness(small, Tc, Ks, T_cam) for Tc in cands]   # the image: a dark hole or a solid face turned to the camera
-                for i_, Tc in enumerate(cands):                        # depth first: points inside a candidate opening face turned to the camera = the hole
-                    n_o = Tc[:3, 2]
-                    f_c = Tc[:3, 3] + 0.039 * n_o                      # that face's centre
-                    if n_o @ (T_cam[:3, 3] - f_c) <= 0:
-                        continue
-                    rel_ = (pts - f_c) @ Tc[:3, :3]                    # in the socket frame, origin on that face
-                    inface = (np.abs(rel_[:, 0]) < 0.030) & (np.abs(rel_[:, 1]) < 0.022)
-                    if inface.sum() > 20:
-                        hole_ = inface & (rel_[:, 2] > -0.035) & (rel_[:, 2] < -0.008)   # inside the body only (not a neighbour or the back)
-                        solid_ = (np.abs(rel_[:, 0]) < 0.010) & (np.abs(rel_[:, 1]) < 0.008) & (np.abs(rel_[:, 2]) < 0.005)   # the face's middle really there
-                        frac = float(hole_.sum() / inface.sum())
-                        how_ = f"depth face{i_} hole {frac:.2f} solid {int(solid_.sum())} dark {dk[i_]}"
-                        if frac > 0.10:
-                            pick_ = i_
-                        elif frac < 0.02 and solid_.sum() >= 10 and (dk[i_] is None or dk[i_] > 0.94):
-                            pick_ = 1 - i_                             # a solid middle (no missing points: a dark hole drops out of stereo) and not dark
-                        break
-                for i_ in ((0, 1) if pick_ is None else ()):
-                    if dk[i_] is not None and dk[i_] < 0.94:
-                        pick_, how_ = i_, how_ + f"; dark face{i_} {dk[i_]:.3f}"   # the hole is seen on that face: the opening is there
-                    elif dk[i_] is not None and dk[i_] > 0.98 and pick_ is None:
-                        pick_, how_ = 1 - i_, how_ + f"; solid face{i_} {dk[i_]:.3f}"                                 # that face is seen solid: the opening is on the other side
-                if pick_ is None:                                      # neither face in view: part_net's axis
-                    pick_ = 0 if cands[0][:3, 2] @ ax_w >= cands[1][:3, 2] @ ax_w else 1
-                    how_ += "; part_net"
-                T = cands[pick_]
-                rest_ = "side" if H == 0.066 else "standing"
-                gt_ = min(kit.PARTS, key=lambda m: np.linalg.norm((GT(m)[:3, 3] + GT(m)[:3, 2] * 0.0195 - T[:3, 3] - T[:3, 2] * 0.0195)[:2]))
-                out.append(f"      (opening of the {rest_} socket at {np.round(T[:2, 3], 3)}: picked face{pick_} by [{how_}]; truth (log only): {'right' if T[:3, 2] @ GT(gt_)[:3, 2] > 0 else 'FLIPPED'})")
-            dets.append(("socket", T, rest_, pr["probs"]))
-        # names: kept from the last look by position; new parts named by part_net's shape (one name each, best total); unseen ones dropped (no ghosts)
-        from scipy.optimize import linear_sum_assignment
-        seen_now = set()
-        for kind in (("socket", "peg") if cam == "head" else ("socket",)):
-            free_names = [f"{sh}_{kind}" for sh in shape_mod.SHAPES if f"{sh}_{kind}" not in HOLD and f"{sh}_{kind}" not in PLACED]   # placed ones keep their pose
-            prev = {n: EST[n] for n in free_names if n in EST}
-            taken, new_ = set(), []
-            for kd, T, rest_, probs_ in sorted(dets, key=lambda d_: d_[1][0, 3]):
-                if kd != kind or T[0, 3] > 0.60:                       # in the bin (its floor is not the table: a table fit there is wrong): not this look's business
-                    continue
-                near = sorted(((np.linalg.norm(Tp[:2, 3] - T[:2, 3]), n) for n, Tp in prev.items() if n not in taken))
-                if near and near[0][0] < 0.05:
-                    taken.add(near[0][1])
-                    seen_now.add(near[0][1])
-                    EST[near[0][1]] = T
-                else:
-                    new_.append((T, probs_))
-            open_ = [m for m in free_names if m not in taken and m not in PLACED]           # a known name not matched here is stale (that part moved): free again
-            if new_ and open_:
-                cost = np.array([[-np.log(max(1e-6, pr_[part_net.CLASSES.index(m)])) for m in open_] for _, pr_ in new_])
-                for i_, j_ in zip(*linear_sum_assignment(cost)):
-                    seen_now.add(open_[j_])
-                    EST[open_[j_]] = new_[i_][0]
-        known_ = [n for n in EST if n not in HOLD and n not in PLACED and (cam == "head" or n.endswith("_socket"))]
-        if len(seen_now) >= 0.5 * len(known_):                         # a look that saw far fewer parts than known (view blocked) deletes nothing
-            for n in [n for n in known_ if n not in seen_now]:
-                del EST[n]
-        else:
-            out.append(f"      (this look saw only {len(seen_now)} of {len(known_)} known parts: the old estimates are kept)")
+            from concurrent.futures import ThreadPoolExecutor             # depth and masks at the same time (the masks need only the colour image)
+            ex_ = ThreadPoolExecutor(2)
+            f_d = ex_.submit(stereo_client.depth, left, right, K, STEREO[cam], iters=head_fs_iters if cam=="head" else 32)
+            f_m = ex_.submit(sam_client.parts, small, backend=str(job.get('foreground_mask_backend','sam3')))
+            if cam != "head":                                              # meanwhile the looking hand goes home: the next plans start from there
+                kit.note = f"stereo: {why}: {cam} hand home"
+                q, _ = kit.go(q, {k: RB.WORK[k] for k in kit.ARM[cam]}, {})
+            depth, inst = kit.wait(lambda: (f_d.result(), f_m.result()))
+            ex_.shutdown(wait=False)
+            rviz_live.cloud(depth, left, K, T_cam)
+            if cam == "head":                                              # free spots are chosen in the head's (wide) view: a wrist goes to look wherever they are
+                LAST_CAM[:] = [K, T_cam, left.shape[1], left.shape[0]]
+            import part_net
+            depth_rejections=[]
+            preds = kit.wait(mv_client.from_masks, left, depth, K, T_cam, inst, cam, depth_rejections)
+            if calibration_mv.PENDING:
+                kit.wait(calibration_mv.replay, out)
+                depth_rejections.clear()
+                preds = kit.wait(mv_client.from_masks, left, depth, K, T_cam, inst, cam, depth_rejections)
+            if depth_rejections:
+                out.append('MV DEPTH REJECT '+json.dumps({'camera':cam,'reason':why,
+                    'capture_id':axis_capture['context']['capture_id'],'rejected':depth_rejections}))
+            from stereo_pose import fit_instances
+            dets, qualities = fit_instances(left, depth, K, T_cam, inst, preds, cam, TABLE,
+                                   refine=lambda *args: kit.wait(fp_bridge.refine, *args), socket_axis=socket_axis)
+            axis_log.write(axis_capture,[{'kind':kd,'quality':quality} for (kd,_,_,_),quality in zip(dets,qualities)])
+            if why=='scan' and cam=='head':
+                import initial_head_quality
+                initial_head_ready[0],detail = initial_head_quality.complete(dets,qualities)
+                out.append('INITIAL HEAD QUALITY '+json.dumps(detail))
+        import scene_association
+        free_names = [f"{sh}_{kind}" for kind in (("socket", "peg") if cam == "head" else ("socket",))
+                      for sh in shape_mod.SHAPES if f"{sh}_{kind}" not in HOLD and f"{sh}_{kind}" not in PLACED]
+        updates = scene_association.associate(dets, EST, free_names, part_net.CLASSES, pending_drop)
+        seen_now = set(updates)
+        for name, T in updates.items():
+            EST[name] = T
+            observed_at[name] = max(observed_at.get(name, float('-inf')), capture_time)
+            if name in pending_drop:
+                pending_drop.pop(name)
+                out.append(f'SCENE TRACK {name}: reacquired after release; kept manipulation identity')
+        unseen = [n for n in free_names if n in EST and n not in seen_now]
+        if unseen:
+            out.append('SCENE TRACK: temporarily unseen estimates retained as obstacles: '+', '.join(unseen))
+        mv_client.bind_estimates(EST, HOLD)
+        rviz_live.write(mv_hud=mv_client.hud(HOLD))
         rows = []
         for n, T in sorted(EST.items()):
             if n in HOLD or not n.endswith("_socket"):
@@ -463,31 +529,18 @@ def run(bench, job):
                     cv2.putText(t_im, f"{w_} wrist" + (" (looked)" if w_ == cam else ""), (10, 24), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (255, 255, 0), 2)
                     tiles.append(t_im)
                 img = np.hstack(tiles)
-            np.save("/tmp/rt758_dev/head.tmp.npy", img)
-            os.replace("/tmp/rt758_dev/head.tmp.npy", "/tmp/rt758_dev/head.npy")
-            os.makedirs("/tmp/rt758_dev/looks", exist_ok=True)                # every look kept per seed, to look back at a misfit
-            cv2.imwrite(f"/tmp/rt758_dev/looks/seed{seed}_{time.strftime('%H%M%S')}_{cam}_{why.replace(' ', '_')[:30]}.png", cv2.cvtColor(img, cv2.COLOR_RGB2BGR))
+            np.save(f"{OUT}/head.tmp.npy", img)
+            os.replace(f"{OUT}/head.tmp.npy", f"{OUT}/head.npy")
+            os.makedirs(f"{OUT}/looks", exist_ok=True)                # every look kept per seed, to look back at a misfit
+            cv2.imwrite(f"{OUT}/looks/seed{seed}_{time.strftime('%H%M%S')}_{cam}_{why.replace(' ', '_')[:30]}.png", cv2.cvtColor(img, cv2.COLOR_RGB2BGR))
         except Exception as e_:                                        # noqa: BLE001
             out.append(f"      (head image not saved: {e_})")
         out.append(f"   (stereo: {why}: {len(dets)} parts in {time.time() - t_:.1f} s; vs the truth (log only): xy median {np.median(errs) if errs else float('nan'):.1f} mm, "
                    f"max {max(errs) if errs else float('nan'):.1f} mm, socket rest wrong {flips}, names right {named}/{len(errs)})")
 
+    import turbo_dynamics
+    out.append('TURBO DYNAMICS '+json.dumps(turbo_dynamics.apply(bench)))
     kp0, kd0 = (np.asarray(v, np.float32).ravel() for v in bench.arm.get_gains())
-    eff0 = np.asarray(bench.arm.get_max_efforts(), np.float32).ravel()
-    fi_ = [kit.names.index(f) for sd in ("left", "right") for f in RB.FINGERS[sd]]
-    if eff0[fi_[0]] > 100:                                             # back to the scene's finger force (3x pressed the fingers into the part: read as empty)
-        eff1 = eff0.copy()
-        eff1[fi_] /= 3.0
-        bench.arm.set_max_efforts(eff1[None])
-    try:                                                               # grippier fingers (sim parameter, allowed by the TA): a peg pushed into its socket slid / tipped in the grip
-        import omni.usd
-        from pxr import PhysxSchema, UsdPhysics
-        g_ = omni.usd.get_context().get_stage().GetPrimAtPath("/World/Grip")
-        UsdPhysics.MaterialAPI(g_).GetStaticFrictionAttr().Set(2.5)
-        UsdPhysics.MaterialAPI(g_).GetDynamicFrictionAttr().Set(2.2)
-        PhysxSchema.PhysxMaterialAPI.Apply(g_).CreateFrictionCombineModeAttr().Set("max")   # finger-part contact takes the finger's friction
-    except Exception as e_:                                            # noqa: BLE001
-        out.append(f"   (finger friction not raised: {e_})")
     SOFT_KX = float(job.get("soft", "1.5"))                             # the inserting arm's stiffness factor (the rest stay stiff)
     KP_X = {"arm": 5.0, "torso": 4.0}                                  # stiffer joint drives (allowed by the TA): the arm sags ~5x less under its own and the part's weight
     kx = np.array([KP_X["arm"] if "_arm_" in n else KP_X["torso"] if n.startswith("torso") else 1.0 for n in kit.names], np.float32)
@@ -496,36 +549,82 @@ def run(bench, job):
     if job.get("stiff", "1") != "0":
         bench.arm.set_gains(kps=(kp0 * kx)[None], kds=(kd0 * np.sqrt(kx))[None])
     curobo_client.start()
-    names = kit.names
-    HEAD = {k: v for k, v in RB.SCAN.items() if k.startswith("head")}  # the head pitched down at the table the whole time (stereo looks)
-    full = np.array([{**RB.WORK, **RB.SCAN, **HEAD}.get(n, bench.home[k]) for k, n in enumerate(names)], np.float32)[None]   # start in the scan posture: the first look needs no move
-    bench.arm.set_joint_positions(full)
-    bench.arm.set_joint_position_targets(full)
+    # The simulator/planners persist across jobs, but previous-scene parts do
+    # not. Before perception there are no measured object poses in this job.
+    kit.plan('set_obstacles',{},[])
+    kit.wait(curobo_client.scene,{},[])
     bench.advance(30)
     t0, wall0 = bench.ticks, time.time()
     q = kit.q_now()
+    if job.get("calibration", "1") != "0":
+        q = calibration_mv.run(kit, q, seed)
     look("scan")                                                       # the head: every part (the pegs stay from this)
     if not PEGTEST:
-        look("scan", cam="left")                                       # the left wrist straight over the sockets: no slant, no hiding
+        if initial_head_ready[0] and str(job.get('initial_wrist','auto'))!='always':
+            out.append('INITIAL SCAN: five reliable head sockets; calibration CNN views retained, wrist scan skipped')
+            # The wrist scan also brought both hands home from the wide scan posture; every later plan starts from there.
+            kit.note = "stereo: scan: both hands home"
+            q, ok_h = kit.go(q, {k: RB.WORK[k] for k in kit.ARM["left"] + kit.ARM["right"]}, {})
+            if not ok_h:
+                for s_h in ("left", "right"):
+                    q, ok_s = kit.go(q, {k: RB.WORK[k] for k in kit.ARM[s_h]}, {})
+                    if not ok_s:
+                        out.append(f"      ({s_h} hand could not go home after the scan)")
+        else:
+            look("scan", cam="left")  # use existing wrist scan only when head evidence is insufficient
+    if job.get("scan_only", "0") == "1":
+        kit.note = "perception verification: no grasp executed"
+        rviz_live.snapshot(bench, note=kit.note)
+        return "\n".join(out)
+    if str(job.get('head_gaze','1')) != '0' and not PEGTEST:
+        import head_gaze
+        import kin
+        importlib.reload(head_gaze)
+        kit.head_gaze=head_gaze.SocketGaze(EST,HOLD,PLACED,kin.camera_pose,
+                                         log_path=axis_path.with_name('head_gaze.jsonl'))
+        resources.callback(kit.head_gaze.close)
+        out.append('HEAD GAZE enabled: remaining table sockets; head joints only, asynchronous with arm motion')
+    if str(job.get('head_recheck',os.environ.get('RT758_HEAD_RECHECK','1'))) != '0':
+        import head_observer
+        importlib.reload(head_observer)
+        head_watch = head_observer.HeadObserver(EST,HOLD,PLACED,out,
+            astra_config.OUT/f'head_recheck_seed{seed}_{time.strftime("%Y%m%d-%H%M%S")}.jsonl',
+            head_observer.LIVE_CONFIG,
+            cameras=tuple(c.strip() for c in str(job.get('recheck_cameras','head')).split(',') if c.strip()),
+            axis_audit=axis_log, socket_axis=socket_axis, head_fs_iters=head_fs_iters)
+        resources.callback(head_watch.close)
+        kit.frame_hook = head_watch.on_frame
+        out.append(f"HEAD RECHECK enabled: {','.join(head_watch.cameras)} continuous FS + SAM3 + CNN + FoundationPose; each valid result applied immediately, latest frame next, no interval/confirmation wait")
+    import camera_render_budget
+    importlib.reload(camera_render_budget)
+    camera_budget = resources.enter_context(camera_render_budget.RenderBudget(
+        bench, enabled=str(job.get('cam','0'))!='1', log=out))
+    camera_budget.set_pairs(head_watch.cameras if head_watch is not None else ('head',))
     TORSOS = [(sq, lean) for lean in (0.2, 0.35, 0.5, 0.65) for sq in (0.85, 0.75, 0.6)]
     TORSO_KEYS = ("torso_1", "torso_2", "torso_3")
     HOME_KEYS = kit.ARM["left"] + kit.ARM["right"] + list(TORSO_KEYS)   # home means the torso too (arm joints alone on a leaning torso hit the table parts)
-    SLOTS = {sd: [tuple(skills.SLOTS[sd]), tuple(skills.SLOTS[sd + "2"])] for sd in ("left", "right")}   # each hand's two slots, the inner one first
-    GOAL = 4
+    GOAL = box_limit or 5
+    out.append(f'SOCKET PHASE SETTINGS: box={box_limit} (target {GOAL}), side={side_limit}')
     HO_AXES = tuple(job.get("ho_axes", "yx"))                          # the pair A takes for a handover (B gets the other)           # the same slots RViz draws as guides (skills.SLOTS)
     used = []
 
-    def free_of(sd, width=None):
-        """Free slots for hand sd (all four; its own side first); held on its 66 mm pair (fingers across the row) only slots with both neighbours empty (the fingers go into the gaps)."""
-        all_ = [sl for v in SLOTS.values() for sl in v]
-        mine_ = SLOTS[sd] + [sl for v in SLOTS.values() for sl in v if sl not in SLOTS[sd]]   # any slot it reaches (its own side first)
-        ok_ = [sl for sl in mine_ if sl not in used and
-               (width is None or width > 0.07 or all(nb not in used for nb in all_ if nb != sl and abs(nb[1] - sl[1]) < 0.09))]
+    def slot_hud(selected=(), state='planning'):
+        rviz_live.write(placement={'selected':list(selected),'state':state,
+                        'occupied':[bin_slots.name_of(xy) for xy in used]})
 
-        def keep66(sl):                                                # slots still open to a 66 mm grip after this one is filled
-            u_ = set(used) | {sl}
-            return sum(1 for s2 in all_ if s2 not in u_ and all(nb not in u_ for nb in all_ if nb != s2 and abs(nb[1] - s2[1]) < 0.09))
-        return sorted(ok_, key=lambda sl: -keep66(sl))                 # the slot that spoils the fewest others first (an outer one before an inner one)
+    capacity_logs = set()
+
+    def free_of(sd, width=None):
+        """Seven candidate centres; exclude occupied footprints and jaw clearance."""
+        occupied = [EST[n] for n in PLACED if n in EST and n.endswith('_socket')]
+        result = bin_slots.capacity_available(used,sd,width,occupied,target=GOAL)
+        key = (tuple(used),width,tuple(result))
+        if width is not None and key not in capacity_logs:
+            capacity_logs.add(key)
+            deferred = [bin_slots.name_of(xy) for xy in bin_slots.available(used,sd,width,occupied) if xy not in result]
+            if deferred:
+                out.append(f'SLOT CAPACITY: {width*1000:.0f} mm grip; defer {deferred} to preserve space for target {GOAL}')
+        return result
     H = np.array([0.42, 0.0, 1.05])                                    # the handover spot, in front of the chest
 
     def with_torso(qq, t):
@@ -546,10 +645,23 @@ def run(bench, job):
 
     # ---- pick from above on a horizontal pair of side faces
     SLIPPED = set()                                                    # (socket, pair) it slipped out of once: not that pair again
+    GRASP_SOURCES = {}
+
+    def plan_updated(name, choice, stage):
+        import head_observer
+        head_consume(name)
+        source=GRASP_SOURCES.get(id(choice[2]))
+        if source is not None and head_observer.grasp_pose_changed(source,est_T(name)):
+            out.append(f'HEAD REPLAN {name}: latest pose changed during {stage}; discard old target before closing')
+            grasp_audit('socket_replan_'+stage,'left' if est_T(name)[1,3]>0 else 'right',name,choice[2],source)
+            return True
+        return False
 
     def grasp_plan(side, name, qb, torsos=None, quiet=False, axes=("x", "y"), skip=()):
         """A top grasp for `side` on `name` from joint values qb (the other arm as in qb): (axis, width, Tg, Tp, q_pre, off) or None. Nothing moves."""
-        T0 = kit.true_T(name)
+        if name in retries.blocked:
+            return None
+        T0 = kit.true_T(name).copy()
         Rm, o = T0[:3, :3], T0[:3, 3]
         up_ = Rm[2, 2] > 0.8
 
@@ -566,7 +678,10 @@ def run(bench, job):
             c /= np.linalg.norm(c)
             return [grasp._ee(sg * c, np.array([0, 0, -1.0]), pads, standoff) for sg in (1.0, -1.0)]
 
-        kit.plan("set_ignore", [name])
+        # Placement/head updates can move EST without a new GPU scene request.
+        # Refresh the CPU preflight too, otherwise released parts remain at
+        # their old held positions when this call changes the ignore list.
+        kit.plan("set_obstacles", {m:kit.true_T(m) for m in kit.PARTS}, [name])
         choice, rejected = None, []
         OFFS = {"x": (0.0, 0.012, -0.012), "y": (0.0, 0.015, -0.015, 0.025, -0.025)}   # pads along the 66 / 84 mm faces
         cands = [(axis, off) for axis in axes for off in OFFS[axis]]   # x pair first: fingers along the row, clear of the neighbours
@@ -616,21 +731,35 @@ def run(bench, job):
                 break
         choice = choice or fallback
         kit.plan("set_tight", False)
+        if choice is not None:
+            GRASP_SOURCES[id(choice[2])]=T0.copy()
+            grasp_audit('socket_plan_result',side,name,choice[2],T0)
         if not quiet and rejected and choice is None:
             out.append(f"   {name}: grasps rejected (neighbours): " + "; ".join(rejected))
         if not quiet and choice is None:
             out.append(f"   {name}: no grasp from above that clears the neighbours")
         return choice
 
-    def pick(side, name, other_goal=None, axes=("x", "y"), to_slot=False, first=None, lift_to=None):
+    def pick(side, name, other_goal=None, axes=("x", "y"), to_slot=False, first=None, lift_to=None, expected_pose=None):
         nonlocal q
+        if name in retries.blocked:
+            return None
         kit.obstacles([name])
         o_ = "right" if side == "left" else "left"
         other_goal = other_goal or {k: RB.WORK[k] for k in kit.ARM[o_]}   # the other arm goes home on the same move (no separate trip)
         skip = set()
         for attempt in range(3):                                       # a grasp the hand is physically stopped on: the next candidate (off-centre / other pair)
-            if attempt:
-                kit.obstacles([name])                                  # a stopped try may have nudged a part
+            updates=head_consume(name)
+            if expected_pose is not None:
+                from head_observer import grasp_pose_changed
+                if grasp_pose_changed(expected_pose,est_T(name)):
+                    out.append(f'HEAD REPLAN {name}: changed pose invalidated the planned turnover')
+                    raise ChangedTurnoverPose(name)
+            if any(u['name']==name for u in updates):
+                first=None
+                skip.clear()
+                out.append(f'HEAD RECHECK {name}: using updated pose; discarded cached grasp')
+            kit.obstacles([name])                                      # use latest neighbours before every attempt, including the first
             choice = first if (attempt == 0 and first is not None) else grasp_plan(side, name, {**q, **other_goal}, axes=axes, skip=skip, quiet=attempt > 0)
             while choice is not None and to_slot and not place_ok(side, name, choice):   # a grasp it could not then set in a slot: not that one
                 skip.add((choice[0], round(choice[5], 3)))
@@ -638,6 +767,11 @@ def run(bench, job):
             if choice is None:
                 return None
             axis, width, Tg, Tp, q_pre, off = choice
+            if plan_updated(name,choice,'planning'):
+                if expected_pose is not None:raise ChangedTurnoverPose(name)
+                first=None;skip.clear()
+                continue
+            grasp_audit('socket_plan', side, name, Tg)
             if off:
                 out.append(f"   {name}: grasped {off * 1000:+.0f} mm off centre on its {axis} pair (neighbours)")
             kit.note = f"{side}: pick {name} on its {axis} pair"
@@ -649,24 +783,38 @@ def run(bench, job):
                 return None
             kit.comp.clear()
             kit.arrive(q, [side], tol=0.004, rounds=4)                 # only drives if the hand is off (no fixed pause)
+            if plan_updated(name,choice,'approach'):
+                if expected_pose is not None:raise ChangedTurnoverPose(name)
+                first=None;skip.clear();q=kit.q_now()
+                continue
             kit.plan("set_tight", True)
             q, ok = kit.straight(q, side, Tp, Tg, ajar(side, width, PICK_GAP), tmin=0.35)
             kit.arrive(q, [side], rounds=2)                            # a short touch-up only: pushing on (offsets winding up) would shove a part it rests on
+            if plan_updated(name,choice,'descent'):
+                q=kit.q_now();E_b=ik.ee_pose(side,q);E_b[2,3]=max(E_b[2,3]+.04,Tp[2,3])
+                q,_=kit.straight(q,side,ik.ee_pose(side,q),E_b,ajar(side,width,PICK_GAP),step=.015)
+                kit.plan('set_tight',False)
+                if expected_pose is not None:raise ChangedTurnoverPose(name)
+                first=None;skip.clear()
+                continue
             short = np.linalg.norm(ik.ee_pose(side, kit.q_now())[:3, 3] - Tg[:3, 3])
             if short > 0.005:
                 T_s = kit.true_T(name)
-                out.append(f"   {name}: hand stopped {short * 1000:.0f} mm short of the grasp (not closing), trying another grasp "
+                out.append(f"   {name}: hand stopped {short * 1000:.0f} mm short of the grasp (not closing), deferred until other sockets "
                            f"[socket axis z {T_s[2, 2]:+.3f}, base {(T_s[2, 3] - TABLE) * 1000:+.1f} mm, hand off {np.round((ik.ee_pose(side, kit.q_now())[:3, 3] - Tg[:3, 3]) * 1000, 1)}]")
                 kit.comp.clear()
                 E_b = ik.ee_pose(side, q)
                 E_b[2, 3] = Tp[2, 3]
                 q, _ = kit.straight(q, side, ik.ee_pose(side, q), E_b, ajar(side, width, PICK_GAP), step=0.015)
                 kit.plan("set_tight", False)
-                skip.add((axis, round(off, 3)))
-                continue
+                defer_socket_retry(name,'stopped short of grasp')
+                return None
+            grasp_audit('socket_preclose', side, name, Tg)
+            head_touch(name)  # protect only from physical closure onward
             q = kit.drive(q, {**q, **kit.closed(side, width)}, 10)
             bench.advance(6)
             held_g = inv(ik.ee_pose(side, kit.q_now())) @ est_T(name)   # the part in the hand, from its estimated pose at the grasp
+            centre_socket(side,name,held_g,width)
             for lift in ((lift_to,) if lift_to else (0.18, 0.12, 0.08)):   # well up before turning anywhere (standing neighbours are 84 mm tall), as high as the arm reaches
                 E_up = ik.ee_pose(side, q)
                 E_up[2, 3] += lift
@@ -683,17 +831,20 @@ def run(bench, job):
                 EST[name] = ik.ee_pose(side, kit.q_now()) @ held_g
                 axis, width = ("y" if axis == "x" else "x"), w_o
             if holding(side, width):
+                centre_socket(side,name,held_g,width)
                 HOLD[name] = (side, held_g)
+                grasp_audit('socket_lift', side, name)
                 return axis, width, held_g
             fa_, fb_ = RB.FINGERS[side]
-            out.append(f"   {name}: slipped out on its {axis} pair, trying the other grasp "
+            out.append(f"   {name}: slipped out on its {axis} pair, deferred until other sockets "
                        f"[hand at the grasp was {short * 1000:.1f} mm off, fingers closed to {abs(kit.q_now()[fa_]) * 1000:.0f}/{abs(kit.q_now()[fb_]) * 1000:.0f} mm (part half-width {width * 500:.0f})]")   # let go, the next candidate
             SLIPPED.add((name, axis))
             q = kit.drive(q, {**q, **kit.opened(side)}, 10)
             E_off = ik.ee_pose(side, q)
             E_off[2, 3] += 0.08
             q, _ = kit.straight(q, side, ik.ee_pose(side, q), E_off, kit.opened(side), step=0.015)
-            skip |= {(axis, round(o_, 3)) for o_ in (0.0, 0.012, -0.012, 0.015, -0.015, 0.025, -0.025)}   # that whole pair
+            defer_socket_retry(name,'grasp did not hold after lift')
+            return None
         return None
 
     def other_home(qq, side, park=False):
@@ -712,11 +863,56 @@ def run(bench, job):
     # ---- set a held socket (opening up) in a free slot on this arm's side
     SLOT_IK_F = pathlib.Path(__file__).with_name("canned") / "slot_ik.json"
     SLOT_IK = json.loads(SLOT_IK_F.read_text()) if SLOT_IK_F.exists() else {}   # slot_ik_table.py: one solved pose per (hand, slot, yaw, closing axis)
-    ROUTES_F = pathlib.Path(__file__).with_name("canned") / "place_routes.json"
+    ROUTES_F = pathlib.Path(job.get("routes", pathlib.Path(__file__).with_name("canned") / "place_routes.json"))
     ROUTES = json.loads(ROUTES_F.read_text()) if ROUTES_F.exists() else {}     # routes that worked before: replayed, not planned again
+    slot_prefetch = placement_prefetch.PlacementPrefetch()
+    resources.callback(slot_prefetch.close)
+
+    def slot_path(q0, segs, held_boxes, tmin=0., breaks=(), normal=()):
+        """Prepare a placement path without moving; never bypass a collision."""
+        tr = kit._trajectory(q0,segs,held_boxes,tmin,phase_breaks=breaks,normal_phases=normal)
+        if tr is None:
+            hit = kit.plan('last_hit')
+            if ('obst_' in hit or 'held_' in hit) and not kit.plan('get_tight'):
+                kit.plan('set_tight',True)
+                try:
+                    tr = kit._trajectory(q0,segs,held_boxes,tmin,phase_breaks=breaks,normal_phases=normal)
+                finally:
+                    kit.plan('set_tight',False)
+            if tr is None:
+                out.append('SLOT PATH REJECTED '+kit.plan('last_hit'))
+        return tr
+
+    def confirm_placement(commanded, got, aims):
+        """One bounded arrival check shared by single and paired placement."""
+        def repair(measured, sides):
+            T_box = np.eye(4); T_box[2,3] = .0195
+            boxes = {s:(h @ T_box,(.084,.066,.039))
+                     for n,(s,h) in HOLD.items() if n.endswith('_socket')}
+            segments = {}
+            for s in sides:
+                target = aims[s] @ inv(got[s][2])
+                target[:3,3] += SAG
+                path = kit.plan('straight',s,measured,ik.ee_pose(s,measured),target,.005)
+                if not path:
+                    return None
+                segments[s] = path
+            trajectory = slot_path(measured,segments,boxes)
+            if trajectory is None:
+                return None
+            # Preserve the force targets of BOTH hands, including a hand
+            # already at its slot. No torso/other-arm repositioning here.
+            shut = {k:v for s,(_,w,_) in got.items() for k,v in kit.closed(s,w).items()}
+            shut.update({k:commanded[k] for k in commanded if 'finger' in k and k not in shut})
+            return kit.play(measured,trajectory,shut)
+        result = placement_release.confirm(kit,commanded,got,aims,holding,repair)
+        for s,(name,_,held) in got.items():
+            grasp_audit('socket_release_check',s,name,aims[s] @ inv(held))
+        return result
 
     def place(side, name, width, held, other_goal=None, lead=None, tag="direct", also_held=()):
         nonlocal q
+        selection_started = time.perf_counter()
         if other_goal is None and not also_held:                       # the other hand goes home on the same move (as can_place assumed)
             other_goal = {k: RB.WORK[k] for k in kit.ARM["right" if side == "left" else "left"]}
         kit.obstacles([name, *also_held])                              # what the hands hold is not an obstacle
@@ -727,7 +923,6 @@ def run(bench, job):
             return False
         free = free_of(side, width)                                    # any free slot (its own side first); a 66 mm grip needs empty neighbours
 
-        yaws = (0.0, np.pi)                                            # the socket's long side (84 mm) always along base x: fingers fit whichever pair is held
         other = "right" if side == "left" else "left"
         lead = {s_: p_ for s_, p_ in (lead or {}).items() if p_}
         if other in lead and side in lead:                             # overlapped: B starts turning it up (pulling out) once A is a third of the way out (all at once knocks the socket out)
@@ -740,10 +935,18 @@ def run(bench, job):
             q_s.update({k: p_[-1][k] for k in kit.ARM[s_]})
         moving = kit.ARM[side] + list(TORSO_KEYS)
         kit.note = f"{side}: {name} to a slot"
+        supplied = slot_prefetch.take(name,side)
+        preview = placement_previews.pop((name,side),None)
+        if preview is not None and np.linalg.norm(preview['held'][:3,3]-held[:3,3])<.010 and R.from_matrix(preview['held'][:3,:3].T@held[:3,:3]).magnitude()<np.radians(5):
+            supplied.append(preview)
+            out.append(f'SLOT PREFLIGHT {name}: reusing checked endpoint seed; revalidate actual grip')
+        prefetched = {(tuple(row['slot']),round(row['yaw'],6)):row['q'] for row in supplied}
+        if supplied:
+            out.append(f"SLOT PREFETCH {name}: {len(supplied)} endpoint seeds ready during handover; no wait; actual grip revalidated")
         cands = []
         for slot in free:
             per = []
-            for yaw in yaws:
+            for yaw in bin_slots.yaws(slot):
                 T_slot = np.eye(4)
                 T_slot[:3, :3] = R.from_euler("z", yaw).as_matrix()
                 T_slot[:3, 3] = [slot[0], slot[1], skills.BIN_FLOOR + RELEASE_UP]
@@ -751,21 +954,28 @@ def run(bench, job):
                 E_pl[:3, 3] += SAG                                     # the hand ends this much off its target at the bottom (gravity sag, frozen while moving)
                 key = f"{side}|{slot[0]:.3f},{slot[1]:.3f}|{yaw:.2f}|{tag}"
                 c = ROUTES.get(key)
-                if c and max(abs(c["start"][k] - q_s[k]) for k in c["start"]) < 0.1:
+                if c and max(abs(c["start"][k] - q_s[k]) for k in c["start"]) < 0.1 and all(r["ok"] for r in kit.plan("placement_load",[c["wps"][-1],c["down"][-1]])):
                     E_end = ik.ee_pose(side, {**q_s, **c["down"][-1]})     # a saved route only if it ends where THIS grip puts the hand (it does not know the grip)
                     if np.linalg.norm(E_end[:3, 3] - E_pl[:3, 3]) < 0.005 and np.degrees(np.arccos(np.clip((np.trace(E_end[:3, :3].T @ E_pl[:3, :3]) - 1) / 2, -1, 1))) < 5:
-                        per.append((0.0, slot, yaw, T_slot, E_pl, key, None))
+                        seconds = bin_slots.travel_seconds(q_s,{**q_s,**c['down'][-1]},c['wps']+c['down'])
+                        per.append((seconds, slot, yaw, T_slot, E_pl, key, None))
                         continue
                 sol, tabled = None, False
-                tabs_ = [t_ for yk_ in (0.0, np.pi) for cl_ in ("x", "y") for t_ in [SLOT_IK.get(f"{side}|{slot[0]:.3f},{slot[1]:.3f}|{yk_:.2f}|{cl_}")] if t_]
+                tabs_ = [t_ for yk_ in bin_slots.yaws(slot) for cl_ in ("x", "y") for t_ in [SLOT_IK.get(f"{side}|{slot[0]:.3f},{slot[1]:.3f}|{yk_:.2f}|{cl_}")] if t_]
                 tabs_.sort(key=lambda t_: -float(ik.ee_pose(side, {**q_s, **t_})[:3, 0] @ E_pl[:3, 0]))   # the table pose whose fingers close the same way first
+                supplied_seed = prefetched.get((tuple(slot),round(yaw,6)))
+                if supplied_seed:
+                    tabs_.insert(0,supplied_seed)
                 for t_ in tabs_[:2]:                                   # the table's pose for this slot first: a solved pose a few mm away always converges
                     if sol is not None:
                         continue
                     seed_ = {**q_s, **(other_goal or {}), **t_}
+                    if also_held:
+                        seed_.update({k:q_s[k] for k in kit.ARM[other]})
                     sol = ik.solve(side, E_pl, seed_, iters=150)
                     if sol is not None:
-                        q_pl = other_home({**seed_, **sol}, side) or other_home({**seed_, **sol}, side, park=True)   # home hand pose, else parked out of the way
+                        q_pl = ({**seed_,**sol} if not also_held and all(k in t_ for k in kit.ARM[other]) else
+                                other_home({**seed_, **sol}, side) or other_home({**seed_, **sol}, side, park=True))
                         sol = sol if q_pl is not None else None
                         sol, tabled = (sol, True) if q_pl is not None else (None, False)
                 if sol is None:
@@ -796,13 +1006,38 @@ def run(bench, job):
                     big = {k: round(float(np.degrees(q_pl[k] - q_s[k]))) for k in moving if abs(q_pl[k] - q_s[k]) > 1.0}
                     out.append(f"      (slot {slot} yaw {np.degrees(yaw):.0f}: IK needs a {np.degrees(travel):.0f} deg swing {big}, skipped)")
                     continue
-                per.append((travel, slot, yaw, T_slot, E_pl, key, q_pl))
-            cands += sorted(per, key=lambda c_: c_[0])                 # own slot first; within it the yaw that turns the arm least
-        for travel, slot, yaw, T_slot, E_pl, key, q_pl in cands:
+                per.append((bin_slots.travel_seconds(q_s,q_pl), slot, yaw, T_slot, E_pl, key, q_pl))
+            cands.extend(per)
+        cands.sort(key=lambda c_:c_[0])                               # compare times across ALL slots, including torso limits
+        out.append('SLOT RANK '+name+': '+', '.join(f'{bin_slots.name_of(c_[1])}/{np.degrees(c_[2]):.0f}={c_[0]:.2f}s' for c_ in cands))
+        ranked_at = time.perf_counter()
+        T_box = np.eye(4); T_box[2, 3] = .0195
+        held_boxes = {s:(h @ T_box,(.084,.066,.039)) for n,(s,h) in HOLD.items() if n.endswith('_socket')}
+        held_boxes[side] = (held @ T_box,(.084,.066,.039))
+        endpoints = kit.plan('placement_endpoints',side,q_s,
+                             [(i,c_[6],c_[4]) for i,c_ in enumerate(cands) if c_[6] is not None],
+                             held_boxes,bool(also_held))
+        usable = placement_targets.feasible(endpoints,curobo_client.valid)
+        # Every candidate is validated cheaply before any expensive route search.
+        # Keep alternative idle-arm postures if a valid goal's route is blocked.
+        prepared = [(*c_,None,'saved route') for c_ in cands if c_[6] is None]
+        for row in usable:
+            c_ = cands[row['index']]
+            prepared.append((row['seconds'],*c_[1:6],row['q'],row['up'],row['parking']))
+        prepared.sort(key=lambda c_:c_[0])
+        out.append(f'SLOT TARGETS {name}: rank {(ranked_at-selection_started)*1000:.1f} ms, '
+                   f'endpoint check {(time.perf_counter()-ranked_at)*1000:.1f} ms; '
+                   f'{len(usable)}/{len(endpoints)} postures feasible; invalid goals skipped before route search')
+        home_route, home_checked = None, False
+        route_calls = 0
+        execution_seconds = 0.
+        for seconds, slot, yaw, T_slot, E_pl, key, q_pl, up, parking in prepared:
             E_pp = E_pl.copy()
             E_pp[2, 3] += 0.10
             c = ROUTES.get(key)
             if q_pl is None:
+                if max(abs(c['start'][k]-q_s[k]) for k in c['start']) >= .1:
+                    continue  # after an executed retry, the old cached start is no longer ours
                 wps = [{**q_s, **w} for w in c["wps"]]
                 down = [{**q_s, **w} for w in c["down"]]
                 dn = kit.plan("straight", side, wps[-1], ik.ee_pose(side, wps[-1]), E_pl, 0.01)   # this grip's own way down from the replayed top
@@ -811,17 +1046,19 @@ def run(bench, job):
                 fresh = False
                 out.append(f"      (slot {slot}: saved route replayed)")
             else:
-                up = kit.plan("straight", side, q_pl, E_pl, E_pp, 0.01)    # the vertical descent, worked out before moving (never let go in the air)
-                if up is None:
-                    out.append(f"      (slot {slot} yaw {np.degrees(yaw):.0f}: no straight descent)")
-                    continue
                 keys = kit.ARM["left"] + kit.ARM["right"] + list(TORSO_KEYS)
-                wps = kit.route(q_s, {k: up[-1][k] for k in keys})
+                route_calls += 1
+                wps = kit.slot_route(q_s, {k: up[-1][k] for k in keys},held_boxes)
                 via_ = False
                 if wps is None:                                        # no direct path: by way of home (both arms and the torso at WORK), the held part kept
                     mid_ = {k: RB.WORK[k] for k in keys}
-                    w1_ = kit.route(q_s, mid_)
-                    w2_ = kit.route({**q_s, **mid_}, {k: up[-1][k] for k in keys}) if w1_ else None
+                    if not home_checked:
+                        home_route = kit.slot_route(q_s, mid_,held_boxes)
+                        home_checked = True
+                        route_calls += 1
+                    w1_ = home_route
+                    w2_ = kit.slot_route({**q_s, **mid_}, {k: up[-1][k] for k in keys},held_boxes) if w1_ else None
+                    route_calls += bool(w1_)
                     wps, via_ = (w1_ + w2_, True) if w1_ and w2_ else (None, False)
                     out.append(f"      (slot {slot} yaw {np.degrees(yaw):.0f}: no direct path, by way of home: {'ok' if wps else 'none either'})")
                 if wps is None:
@@ -833,15 +1070,33 @@ def run(bench, job):
                 down = up[::-1][1:] + [q_pl]
                 fresh = True
             kit.note = f"{side}: {name} to slot {slot}"
-            segs = {s_: lead.get(s_, []) + wps for s_ in ("left", "right")}   # lead-in and transfer on one spline: no stop in between
+            out.append(f'SLOT SELECT {name}: {bin_slots.name_of(slot)}, yaw {np.degrees(yaw):.0f}, estimated travel {seconds:.2f}s; '
+                       f'idle arm {parking}; validating path')
+            selected_slot = [{'slot':bin_slots.name_of(slot),'part':name,'hand':side}]
+            # The synchronized handover and transport keep separate clocks.
+            # A padded retreat/turn must not slow the entire cached route.
+            lead_n = max((len(p_) for p_ in lead.values()),default=0)
+            paired_lead = {s_: (lead.get(s_,[]) + [lead[s_][-1]]*(lead_n-len(lead[s_])) if s_ in lead else [dict(q)]*lead_n)
+                           for s_ in ('left','right')}
+            segs = {s_:paired_lead[s_]+wps for s_ in ('left','right')}
             T_box = np.eye(4)
             T_box[2, 3] = 0.0195
-            q2 = kit.move(q, segs, {**kit.closed(side, width), **(kit.opened(other) if lead else {})}, {side: (held @ T_box, (0.084, 0.066, 0.039))})   # the socket in the hand checked too
-            if q2 is q:
+            held_boxes = {s:(h @ T_box,(.084,.066,.039)) for n,(s,h) in HOLD.items() if n.endswith('_socket')}
+            held_boxes[side] = (held @ T_box,(.084,.066,.039))
+            descent = slot_path(wps[-1],{side:down},held_boxes,.4)
+            transport = slot_path(q,segs,held_boxes,breaks=(lead_n,) if lead_n else (),
+                                  normal=(0,) if lead_n else ()) if descent is not None else None
+            if transport is None:
+                slot_hud(selected_slot,'blocked')
                 ROUTES.pop(key, None)
                 continue
-            kit.arrive(q2, [side], tol=0.0015, rounds=3)               # a short closed-loop touch-up over the slot: the descent then lands within ~1 mm
-            q = kit.move(q2, {side: down}, kit.closed(side, width), None, 0.4)
+            out.append(f'SLOT READY {name}: selection + route + validation {time.perf_counter()-selection_started-execution_seconds:.3f}s; '
+                       f'{route_calls} route calls')
+            slot_hud(selected_slot,'placing')
+            execution_started = time.perf_counter()
+            q2 = kit.play(q,transport,{**kit.closed(side,width),**(kit.opened(other) if lead else {})},normal_speed=bool(lead_n))
+            kit.arrive(q2, [side], tol=0.0015, rounds=3, learn=0.)     # fast transit lag is not a static joint offset
+            q = kit.play(q2,descent,kit.closed(side,width))
             if fresh:
                 arm_keys = kit.ARM["left"] + kit.ARM["right"] + list(TORSO_KEYS)
                 ROUTES[key] = {"start": {k: q_s[k] for k in arm_keys}, "wps": [{k: w[k] for k in arm_keys} for w in wps],
@@ -849,14 +1104,32 @@ def run(bench, job):
                 ROUTES_F.write_text(json.dumps(ROUTES))
             if np.linalg.norm(ik.ee_pose(side, q)[:3, 3] - E_pl[:3, 3]) > 0.02:
                 out.append(f"   {name}: descent into slot {slot} blocked, trying the next")
+                q = kit.q_now(); q_s = dict(q); lead = {}
+                home_route, home_checked = None, False
+                execution_seconds += time.perf_counter()-execution_started
                 continue
+            if not holding(side, width):
+                out.append(f"   {name}: not in the {side} hand at the slot")
+                HOLD.pop(name, None)
+                EST.pop(name, None)
+                return False
+            q, release_ready = confirm_placement(q,{side:(name,width,held)},{side:T_slot})
+            if not holding(side,width):
+                out.append(f"   {name}: lost during arrival check in the {side} hand")
+                HOLD.pop(name,None)
+                EST.pop(name,None)
+                return False
             Ts_ = kit.true_T(name)
             off = max(np.linalg.norm(Ts_[:2, 3] - T_slot[:2, 3]), Ts_[2, 3] - T_slot[2, 3])
-            if off > 0.02:                                             # the socket is not over its slot (hand pushed or stopped): lift back, never let go off the slot
+            if side not in release_ready:                              # still short after bounded recovery: keep holding, try another route
                 out.append(f"   {name}: hand stopped {off * 1000:.0f} mm short of slot {slot} "
                            f"({np.round((ik.ee_pose(side, kit.q_now())[:3, 3] - E_pl[:3, 3]) * 1000, 0)} mm, socket {np.round((kit.true_T(name)[:3, 3] - T_slot[:3, 3]) * 1000, 0)}), lifting back")
                 q = kit.move(q, {side: down[::-1][1:]}, kit.closed(side, width), None, 0.8)
                 ROUTES.pop(key, None)
+                q = kit.q_now(); q_s = dict(q); lead = {}
+                home_route, home_checked = None, False
+                execution_seconds += time.perf_counter()-execution_started
+                out.append(f'SLOT RETRY {name}: replanning from measured post-retract joints; handover lead consumed')
                 continue
             ok = True
             T0 = kit.true_T(name)
@@ -867,7 +1140,7 @@ def run(bench, job):
                 HOLD.pop(name, None)
                 EST.pop(name, None)
                 return False
-            T_rel = est_T(name).copy()                                 # where the hand lets it go
+            T_rel = release_ready[side]                               # measured pose used by the release decision
             q = kit.drive(q, {**q, **ajar(side, width, 0.006)}, 6)
             bench.advance(4)
             HOLD.pop(name, None)
@@ -879,6 +1152,8 @@ def run(bench, job):
             q, ok = kit.straight(q, side, ik.ee_pose(side, q), E_u, ajar(side, width, 0.006), step=0.015, tmin=0.25)
             q = kit.drive(q, {**q, **kit.opened(side)}, 8)
             used.append(slot)
+            kit.bin_exit_arms.add(side)
+            slot_hud(selected_slot,'placed')
             bench.advance(5)
             d = np.hypot(*(T_rel[:2, 3] - T_slot[:2, 3])) * 1000
             ok = d < 25
@@ -890,12 +1165,15 @@ def run(bench, job):
             out.append(f"      [{dbg}]")
             return ok
         out.append(f"   {name}: no way into a free {side} slot")
+        slot_hud(state='no feasible route')
         return None                                                    # still in the hand
 
     # ---- both arms at once: two face-up sockets, one per hand, picked and set in the two slots together
     def pick_both(nl, nr):
         """Plan both grasps on one torso pose (nothing moves unless both work), then reach, close and lift together. {side: (name, width, held)} or None."""
         nonlocal q
+        if {nl,nr} & retries.blocked:
+            return None
         kit.obstacles([nl, nr])
         cl = grasp_plan("left", nl, q, quiet=True)
         if cl is None:
@@ -910,11 +1188,16 @@ def run(bench, job):
             return None
         both_open = {**ajar("left", cl[1], PICK_GAP), **ajar("right", cr[1], PICK_GAP)}
         kit.note = f"both hands: pick {nl} and {nr}"
+        if plan_updated(nl,cl,'pair_planning') or plan_updated(nr,cr,'pair_planning'):
+            return None
         q, ok = kit.go(q, {k: q_pre[k] for k in HOME_KEYS}, both_open)
         if not ok:
             return None
         kit.comp.clear()
         kit.arrive(q, ["left", "right"], tol=0.004, rounds=4)
+        if plan_updated(nl,cl,'pair_approach') or plan_updated(nr,cr,'pair_approach'):
+            q=kit.q_now()
+            return None
         kit.plan("set_tight", True)
         kit.plan("set_ignore", [nl, nr])
         pl = kit.plan("straight", "left", q, cl[3], cl[2], 0.01)
@@ -924,16 +1207,26 @@ def run(bench, job):
         kit.arrive(q, ["left", "right"])
         qm = kit.q_now()
         offs_ = {s_: (ik.ee_pose(s_, qm)[:3, 3] - c_[2][:3, 3]) * 1000 for s_, c_ in (("left", cl), ("right", cr))}
-        if pl is None or pr is None or max(np.linalg.norm(ik.ee_pose(s_, qm)[:3, 3] - c_[2][:3, 3]) for s_, c_ in (("left", cl), ("right", cr))) > 0.005:
+        changed=plan_updated(nl,cl,'pair_descent') or plan_updated(nr,cr,'pair_descent')
+        if changed or pl is None or pr is None or max(np.linalg.norm(ik.ee_pose(s_, qm)[:3, 3] - c_[2][:3, 3]) for s_, c_ in (("left", cl), ("right", cr))) > 0.005:
             out.append(f"   both hands: did not get down onto {nl} / {nr} (not closing)")
             ups = {s_: kit.plan("straight", s_, q, ik.ee_pose(s_, q), c_[3], 0.015) for s_, c_ in (("left", cl), ("right", cr))}
             q = kit.move(q, {s_: p_ for s_, p_ in ups.items() if p_}, both_open, None, 0.8)
             kit.plan("set_tight", False)
+            if not changed and pl is not None and pr is not None:
+                for s_,n_ in (('left',nl),('right',nr)):
+                    if np.linalg.norm(offs_[s_])>5:
+                        defer_socket_retry(n_,'paired approach stopped short')
             return None
         shut = {**kit.closed("left", cl[1]), **kit.closed("right", cr[1])}
+        grasp_audit('socket_preclose', 'left', nl, cl[2])
+        grasp_audit('socket_preclose', 'right', nr, cr[2])
+        head_touch(nl,nr)
         q = kit.drive(q, {**q, **shut}, 10)
         bench.advance(6)
         held_g = {s_: inv(ik.ee_pose(s_, kit.q_now())) @ est_T(n_) for s_, n_ in (("left", nl), ("right", nr))}   # each part in its hand, from its estimate
+        for s_,n_,c_ in (('left',nl,cl),('right',nr,cr)):
+            centre_socket(s_,n_,held_g[s_],c_[1])
         lifts = {}
         for s_ in ("left", "right"):
             for lift in (0.18, 0.12, 0.08):                            # well up (the planner needs a start clear of the parts), as high as this arm reaches
@@ -945,6 +1238,8 @@ def run(bench, job):
         q = kit.move(q, {s_: p_ for s_, p_ in lifts.items() if p_}, shut, None, 0.3)
         kit.plan("set_tight", False)
         got, empty = {}, []
+        grasp_audit('socket_lift', 'left', nl)
+        grasp_audit('socket_lift', 'right', nr)
         for s_, n_, c_ in (("left", nl, cl), ("right", nr, cr)):
             if not lifts.get(s_) or not holding(s_, c_[1]):
                 fa_, fb_ = RB.FINGERS[s_]
@@ -954,6 +1249,7 @@ def run(bench, job):
                 SLIPPED.add((n_, c_[0]))
                 empty.append(s_)
                 continue
+            centre_socket(s_,n_,held_g[s_],c_[1])
             HOLD[n_] = (s_, held_g[s_])
             got[s_] = (n_, c_[1], held_g[s_])
         if empty and got:                                              # the empty hand opens and goes home, out of the way of the one still holding
@@ -962,6 +1258,10 @@ def run(bench, job):
             kit.note = f"{empty[0]} hand home (empty)"
             q, _ = kit.go(q, {k: RB.WORK[k] for s_ in empty for k in kit.ARM[s_]},
                           {**{k: v for s_ in empty for k, v in kit.opened(s_).items()}, **{k: v for s_, v_ in got.items() for k, v in kit.closed(s_, v_[1]).items()}})
+        elif empty:
+            q = kit.drive(q, {**q, **{k:v for s_ in empty for k,v in kit.opened(s_).items()}},10)
+        for s_ in empty:
+            defer_socket_retry(nl if s_=='left' else nr,'paired grasp did not hold after lift')
         return got
 
     def place_both(got):
@@ -971,33 +1271,42 @@ def run(bench, job):
         kit.obstacles([v[0] for v in got.values()])
         kit.plan("set_ignore", [v[0] for v in got.values()])           # the sockets in the hands are not obstacles
         sides = list(got)
-        T_slots, E_pls = {}, {}
-        slot_of = {}
+        options = {}
         for side in sides:
             n_, w_, held_ = got[side]
-            if not free_of(side):
+            options[side] = placement_prefetch.solve_seeds(ik,side,q,held_,free_of(side,w_),SLOT_IK,RB.WORK)
+            if not options[side]:
                 return None
-            slot = slot_of[side] = free_of(side)[-1]                   # both hands: the outer slots (the inner pair puts the two wrists together)
-            for yaw in (0.0, np.pi):
-                T_slot = np.eye(4)
-                T_slot[:3, :3] = R.from_euler("z", yaw).as_matrix()
-                T_slot[:3, 3] = [slot[0], slot[1], skills.BIN_FLOOR + RELEASE_UP]
-                E_pl = T_slot @ inv(held_)
-                E_pl[:3, 3] += SAG
-                T_slots[(side, yaw)], E_pls[(side, yaw)] = T_slot, E_pl
         best = None
-        combos = [dict(zip(sides, ys)) for ys in ([(0.0,), (np.pi,)] if len(sides) == 1 else [(a_, b_) for a_ in (0.0, np.pi) for b_ in (0.0, np.pi)])]
-        for yw in combos:
+        combos = bin_slots.paired_options(options,{s:got[s][1] for s in sides})
+        occupied = [EST[n] for n in PLACED if n in EST and n.endswith('_socket')]
+        capacity = [(row,bin_slots.completion_capacity(
+            [*used,*(tuple(ch['slot']) for ch in row[1].values())],occupied)) for row in combos]
+        if capacity:
+            needed = max(0,GOAL-len(used)-len(sides))
+            best_capacity = max(c for _,c in capacity)
+            if best_capacity < needed:
+                capacity = [(row,bin_slots.completion_capacity(
+                    [*used,*(tuple(ch['slot']) for ch in row[1].values())],occupied,wide_only=False)) for row in combos]
+                best_capacity = max(c for _,c in capacity)
+            combos = [row for row,c in capacity if c>=min(needed,best_capacity)]
+        # Cheap endpoint estimates rank all pairs. Only the first feasible pair
+        # gets a full route; do not run a GPU planner for every displayed slot.
+        for estimate, chosen in combos[:8]:                          # bound coupled IK work; sequential placement is the fallback
+            slot_of = {s:tuple(chosen[s]['slot']) for s in sides}
+            yw = {s:chosen[s]['yaw'] for s in sides}
+            T_slots = {(s,yw[s]):bin_slots.pose(slot_of[s],yw[s]) for s in sides}
+            E_pls = {(s,yw[s]):T_slots[(s,yw[s])] @ inv(got[s][2]) for s in sides}
+            for E_pl in E_pls.values():
+                E_pl[:3,3] += SAG
             from_table = False
             tab_both = dict(q)
             for s_ in sides:
-                for cl_ in ("x", "y"):
-                    t_ = SLOT_IK.get(f"{s_}|{slot_of[s_][0]:.3f},{slot_of[s_][1]:.3f}|{yw[s_]:.2f}|{cl_}")
-                    if t_:
-                        tab_both.update({k: v for k, v in t_.items() if k in kit.ARM[s_]})
-                        tab_both.update({k: t_[k] for k in TORSO_KEYS})
-                        break
-            for base_ in (tab_both, dict(q), {**q, **{k: RB.WORK[k] for k in TORSO_KEYS}}):   # the table's poses first, then local (the picking lean, the home torso)
+                t_ = chosen[s_]['q']
+                tab_both.update({k: t_[k] for k in kit.ARM[s_]+list(TORSO_KEYS)})
+            bases_ = [tab_both,dict(q),{**q,**{k:RB.WORK[k] for k in TORSO_KEYS}}]
+            bases_ += [{**tab_both,'torso_3':tab_both['torso_3']-delta} for delta in (.10,.20,.30)]
+            for base_ in bases_:
                 q_pl = dict(base_)
                 for side in sides:
                     sol = ik.solve(side, E_pls[(side, yw[side])], q_pl, iters=150)
@@ -1007,14 +1316,13 @@ def run(bench, job):
                 else:
                     sol = True
                 if sol is not None:
+                    if not kit.plan('placement_load',[q_pl])[0]['ok']:
+                        sol = None
+                        continue
                     from_table = base_ is tab_both
                     break
-            if sol is None:                                            # one IK for both hands, torso free (the picking lean may not reach the bin)
-                sol = kit.wait(curobo_client.ik, q, {f"ee_{s_}": E_pls[(s_, yw[s_])] for s_ in sides}
-                               | ({} if len(sides) == 2 else {f"ee_{o_}": ik.ee_pose(o_, q) for o_ in ("left", "right") if o_ not in sides}))
-                if sol is None:
-                    continue
-                q_pl = {**q, **{k: v for k, v in sol.items() if k in q}}
+            if sol is None:
+                continue
             travel = max(abs(q_pl[k] - q[k]) * (0.6 if k.endswith("arm_6") else 1.0) for k in HOME_KEYS)
             if travel > 2.0 and not from_table:
                 continue
@@ -1025,12 +1333,16 @@ def run(bench, job):
                 ups[side] = kit.plan("straight", side, q_pl, E_pls[(side, yw[side])], E_pp, 0.01)
             if any(u_ is None for u_ in ups.values()):
                 continue
-            if best is None or travel < best[0]:
-                best = (travel, yw, q_pl, ups)
+            q_raised={**q_pl,**{k:v for s_ in sides for k,v in ups[s_][-1].items() if k in kit.ARM[s_]}}
+            if not kit.plan('placement_load',[q_raised])[0]['ok']:
+                continue
+            best = (estimate, yw, q_pl, ups)
+            break
         if best is None:
             out.append("      (both hands: no slot pose for both)")
             return None
         _, yw, q_pl, ups = best
+        out.append('SLOT SELECT both: '+', '.join(f'{s}={bin_slots.name_of(slot_of[s])}' for s in sides)+f'; estimated parallel travel {best[0]:.2f}s')
         aims = {s_: T_slots[(s_, yw[s_])] for s_ in sides}
         q_top = {**q_pl, **{k: v for s_ in sides for k, v in ups[s_][-1].items() if k in kit.ARM[s_]}}
         downs = {}
@@ -1038,22 +1350,26 @@ def run(bench, job):
             downs[s_] = [{**q_top, **{k: w[k] for k in kit.ARM[s_]}} for w in ups[s_][::-1][1:]] + [{**q_top, **{k: q_pl[k] for k in kit.ARM[s_]}}]
         held_shut = {k: v for s_, (n_, w_, h_) in got.items() for k, v in kit.closed(s_, w_).items()}
         kit.note = "both hands: to the slots"
-        wps = kit.route(q, {k: q_top[k] for k in HOME_KEYS})
+        T_box = np.eye(4); T_box[2,3] = .0195
+        held_boxes = {s:(v[2] @ T_box,(.084,.066,.039)) for s,v in got.items()}
+        wps = kit.slot_route(q, {k: q_top[k] for k in HOME_KEYS},held_boxes)
         if wps is None:
             return None
-        q2 = kit.move(q, {"left": wps, "right": wps}, held_shut)
-        if q2 is q:
+        selected_slots = [{'slot':bin_slots.name_of(slot_of[s]),'part':got[s][0],'hand':s} for s in sides]
+        descent = slot_path(wps[-1],downs,held_boxes,.4)
+        transport = slot_path(q,{'left':wps,'right':wps},held_boxes) if descent is not None else None
+        if transport is None:
+            slot_hud(selected_slots,'blocked')
             return None
-        kit.arrive(q2, sides, tol=0.0015, rounds=3)                    # short closed-loop touch-up over the slots
-        q = kit.move(q2, downs, held_shut, None, 0.4)
+        slot_hud(selected_slots,'placing')
+        q2 = kit.play(q,transport,held_shut)
+        kit.arrive(q2, sides, tol=0.0015, rounds=3, learn=0.)          # do not learn fast transit lag into both descent targets
+        q = kit.play(q2,descent,held_shut)
         res = {}
-        for side, (n_, w_, h_) in got.items():                        # a socket not over its slot is not let go
-            Ts_ = kit.true_T(n_)
-            if max(np.linalg.norm(Ts_[:2, 3] - aims[side][:2, 3]), Ts_[2, 3] - aims[side][2, 3]) > 0.02:
-                out.append(f"   {n_}: not over its slot, kept in the {side} hand")
-        let = {s_: v for s_, v in got.items() if max(np.linalg.norm(kit.true_T(v[0])[:2, 3] - aims[s_][:2, 3]), kit.true_T(v[0])[2, 3] - aims[s_][2, 3]) <= 0.02}
+        q, release_ready = confirm_placement(q,got,aims)
+        let = {s:got[s] for s in release_ready}
         loose = {k: v for s_, (n_, w_, h_) in let.items() for k, v in ajar(s_, w_, 0.006).items()}
-        T_rel = {s_: est_T(v[0]).copy() for s_, v in let.items()}     # where each hand lets go
+        T_rel = release_ready
         q = kit.drive(q, {**q, **loose}, 6)
         bench.advance(4)
         for s_, (n_, w_, h_) in let.items():
@@ -1077,9 +1393,17 @@ def run(bench, job):
             out.append(f"   {n_}: {'IN BIN' if ok else 'MISSED'} ({d:.1f} mm off slot {slot_of[s_]} by the estimate; truth (log only): {m_.rsplit('_', 1)[0]} "
                        f"{dd:.1f} mm off, {'UPSIDE DOWN' if Tt[2, 2] < -0.9 else 'up' if Tt[2, 2] > 0.9 else 'ON ITS SIDE'}) [both hands]")
             res[s_] = ok
+        kit.bin_exit_arms.update(let)
+        slot_hud(selected_slots,'placed' if len(let)==len(got) else 'partial')
         for s_ in got:
             if s_ not in let:
-                res[s_] = None                                         # kept in the hand (not over its slot)
+                n_,w_,_ = got[s_]
+                if holding(s_,w_):
+                    res[s_] = None                                     # kept in hand after bounded arrival recovery
+                else:
+                    HOLD.pop(n_,None)
+                    EST.pop(n_,None)
+                    res[s_] = False
         return res
 
     # ---- frontal handover: A (left) holds it, B (right) takes it level and turns the opening up
@@ -1087,12 +1411,19 @@ def run(bench, job):
                  "peg": ((0.072, 0.054, 0.051), 0.0255, 0.0105)}      # peg: B's pads across the middle of the plate (the back grasp's place)
 
     def handover(name, width_a, held_a, turn=-90, A="left", kind="socket"):
+        with kit.normal_handover():
+            out.append(f'HANDOVER NORMAL SPEED: {name}; same finite velocity/acceleration limits as ordinary free motion')
+            return handover_motion(name,width_a,held_a,turn,A,kind)
+
+    def handover_motion(name, width_a, held_a, turn=-90, A="left", kind="socket"):
         """A gives, B takes. A left: B is the right hand (y -). A right: everything mirrored in y. A socket face-down (opening along A's tool) and a peg pin up
         (pin against A's tool) both come out of B's -90 deg turn the way they go in: opening up / pin down."""
         nonlocal q
         dims_, zc_, mid_ = PART_GEOM[kind]
         B = "right" if A == "left" else "left"
         sy = 1.0 if A == "left" else -1.0
+        if kind == 'socket':
+            centre_socket(A,name,held_a,width_a)
         T_ = kit.true_T(name)
         axis_b = "y" if abs((inv(T_)[:3, :3] @ ik.ee_pose(A, q)[:3, 0])[0]) > 0.7 else "x"   # B closes on the pair A does not hold
         w_b = grasp.WIDTH[kind][axis_b]
@@ -1116,11 +1447,19 @@ def run(bench, job):
             out.append(f"   {name}: A has no IK at the handover pose")
             return None
         kit.obstacles([name])
-        E_Bw = grasp._ee(np.array([0, 0, 1.0]), np.array([0, sy, 0]), H, 0.22)        # B waits well back so A can turn the socket freely (and carry it in)
+        T_goal = ik.ee_pose(A,{**q,**torso,**sA}) @ held_a
+        E_Bw = grasp.handover_receiver(T_goal,axis_b,B,mid_,.22)
         sBw = ik.solve(B, E_Bw, {**q, **torso, **sA}, iters=150)
         goal = {**torso, **{k: sA[k] for k in kit.ARM[A]}}
         if sBw:
             goal.update({k: sBw[k] for k in kit.ARM[B]})
+        else:
+            out.append(f'   {name}: B has no IK at the face-normal wait pose')
+            return None
+        if kind == 'socket':
+            E_receive = grasp.handover_receiver(T_goal,axis_b,B,mid_)
+            held_expected = inv(E_receive) @ T_goal
+            slot_prefetch.submit(name,B,{**q,**goal},held_expected,free_of(B,w_b),SLOT_IK,RB.WORK)
         kit.note = "handover: A in front of the chest, B beside it"
         T_box = np.eye(4)
         T_box[2, 3] = zc_                                              # the part's box centre in its frame (origin on the back face)
@@ -1134,10 +1473,36 @@ def run(bench, job):
         if not ok:
             out.append(f"   {name}: no path to the handover pose")
             return None
-        Tn = kit.true_T(name)
-        ctr = Tn[:3, 3] + Tn[:3, :3] @ np.array([0, 0, mid_])
-        E_B = grasp._ee(np.array([0, 0, 1.0]), np.array([0, sy, 0]), ctr, 0.0)
-        q, ok = kit.straight(q, B, ik.ee_pose(B, q), E_B, {**kit.closed(A, width_a), **kit.opened(B)}, tmin=0.45)   # straight in from the wait pose, no stop
+        if kind == 'socket':
+            centre_socket(A,name,held_a,width_a)
+        previous_q = q
+        measured = kit.q_now()
+        if kind == 'socket':
+            q,Tn,E_B = grasp.handover_approach(measured,held_a,A,B,axis_b,mid_,ik.ee_pose)
+        else:
+            Tn = kit.true_T(name)
+            E_B = grasp.handover_receiver(Tn,axis_b,B,mid_)
+        # Small durable record for offline replay; no physics steps or camera work.
+        audit_path = pathlib.Path(job.get('_log_path',str(pathlib.Path(OUT)/'job.log'))).with_name('handover_approach.jsonl')
+        T_command = ik.ee_pose(A,previous_q) @ held_a
+        error_mm = float(np.linalg.norm(Tn[:3,3]-T_command[:3,3])*1000)
+        error_deg = float(np.degrees(R.from_matrix(Tn[:3,:3] @ T_command[:3,:3].T).magnitude()))
+        audit_id = f'{name}:{bench.ticks}'
+        record = dict(event='approach',id=audit_id,name=name,giver=A,receiver=B,kind=kind,
+                      q_command=q,q_previous=previous_q,q_measured=measured,held=held_a,box=T_box,dims=dims_,axis=axis_b,mid=mid_,
+                      target=E_B,part_target=Tn,position_error_mm=error_mm,angle_error_deg=error_deg,
+                      ticks=bench.ticks,wall=time.time())
+        with audit_path.open('a') as f:
+            f.write(json.dumps(record,default=lambda x:np.asarray(x).tolist())+'\n')
+        model_error = float(np.linalg.norm(Tn-(ik.ee_pose(A,q)@held_a)))
+        out.append(f'HANDOVER FRAME {name}: previous command tracking error {error_mm:.2f} mm / {error_deg:.2f} deg; '
+                   f'approach target/model matrix error {model_error:.2g}; replay {audit_path}')
+        q, ok = kit.straight(q, B, ik.ee_pose(B, q), E_B,
+                            {**kit.closed(A, width_a), **kit.opened(B)},
+                            {A:(held_a @ T_box,dims_)},tmin=0.45)
+        with audit_path.open('a') as f:
+            f.write(json.dumps(dict(event='result',id=audit_id,ok=bool(ok),
+                                   hit=kit.plan('last_hit') if not ok else '',wall=time.time()))+'\n')
         if not ok:
             out.append(f"   {name}: B could not come in onto the socket")
             return None
@@ -1150,22 +1515,24 @@ def run(bench, job):
             Rz90 = np.eye(4)
             Rz90[:3, :3] = R.from_euler("z", 90, degrees=True).as_matrix()
             Rz90[:3, 3] = (np.eye(3) - Rz90[:3, :3]) @ np.array([0, 0, mid_])   # about the part's axis through its middle
-            HOLD[name] = (A, HOLD[name][1] @ Rz90) if name in HOLD and HOLD[name][0] == A else HOLD.get(name)
+            held_a[:] = held_a @ Rz90
+            HOLD[name] = (A,held_a)
             w_b = w_other
         q = kit.drive(q, {**q, **kit.closed(B, w_b)}, 6)
-        f_B = [abs(kit.q_now()[f_]) for f_ in RB.FINGERS[B]]
-        if not (min(f_B) > w_b / 2 - 0.008 and max(f_B) < 0.048):      # B closed on nothing (shut past it, or left open): A still has it; B lets go and backs off
-            #                                                              (on a peg's 54 mm pair B's fingers read ~39 mm and hold: the opening rule alone is too strict here)
+        if not holding(B,w_b):                                       # Gap differs from the part: A keeps it while B retreats.
             out.append(f"   {name}: {B} hand closed on nothing at the handover, {A} keeps it (fingers {[round(abs(kit.q_now()[f_]) * 1000, 1) for f_ in RB.FINGERS[B]]} mm, part half-width {w_b * 500:.0f} mm)")
             q = kit.drive(q, {**q, **kit.opened(B)}, 8)
             E_bk = ik.ee_pose(B, q)
             E_bk[1, 3] += -sy * 0.12
             q, _ = kit.straight(q, B, ik.ee_pose(B, q), E_bk, {**kit.closed(A, width_a), **kit.opened(B)}, step=0.015, tmin=0.3)
             return None
+        # Determine the receiver's grip while A still holds, before releasing A.
+        held_b = inv(ik.ee_pose(B, kit.q_now())) @ est_T(name)
+        if kind == 'socket':
+            centre_socket(B,name,held_b,w_b)
         q = kit.drive(q, {**q, **kit.opened(A)}, 10)
         E_aw = ik.ee_pose(A, q)
         E_aw[1, 3] += sy * 0.15
-        held_b = inv(ik.ee_pose(B, kit.q_now())) @ est_T(name)        # B's grip is known now (from A's): it turns the opening up on its way to the slot (place)
         HOLD[name] = (B, held_b)
         T_x = kit.true_T(name)
         out.append(f"      [handover {A}->{B}: opening points {np.round(-T_x[:3, 2], 2)} (want {'-y' if A == 'left' else '+y'}), "
@@ -1193,18 +1560,40 @@ def run(bench, job):
     # ---- would `side` reach a free slot with the grasp it would take on `name`? (IK only, nothing moves)
     def can_place(side, name):
         o_ = "right" if side == "left" else "left"
+        checked_ = set()
         for axes_ in (("x", "y"), ("y",), ("x",)):                     # the best grasp first; if its pair has no free slot (a 66 mm grip needs empty neighbours), each pair alone
             ch = grasp_plan(side, name, {**q, **{k: RB.WORK[k] for k in kit.ARM[o_]}}, quiet=True, axes=axes_)
-            if ch is not None and place_ok(side, name, ch):
+            if ch is None:
+                continue
+            key_ = (ch[0],tuple(np.asarray(ch[2]).ravel()),tuple(sorted(ch[4].items())))
+            if key_ in checked_:
+                continue
+            checked_.add(key_)
+            if place_ok(side, name, ch):
                 return ch                                              # the grasp itself (the pick reuses it)
         return None
 
     def place_ok(side, name, ch):
-        """With grasp `ch`, would `side` reach a free slot? (IK only)"""
+        """Check release pose, above-bin reach, load and mesh clearance before grasp."""
         o_ = "right" if side == "left" else "left"
         held_ = inv(ch[2]) @ kit.true_T(name)                          # the socket in the hand as it will be held
+        # Both physical jaws converge to an approximately +8 mm centre in
+        # this gripper. This is a shared preflight prior; execution still uses
+        # the measured centre after closing, never this estimate.
+        held_[0,3] += .008 - (held_ @ np.array([0.,0.,.0195,1.]))[0]
+        poses_ = {n:kit.true_T(n) for n in kit.PARTS}
+        box_=np.eye(4);box_[2,3]=.0195
+        placement_previews.pop((name,side),None)
+        def feasible_(goal_,target_):
+            import placement_targets
+            rows_ = kit.plan('placement_preview',side,ch[4],[(0,goal_,target_)],
+                             {side:(held_@box_,(.084,.066,.039))},poses_,[name])
+            rows_ = placement_targets.feasible(rows_,lambda qs_:kit.wait(curobo_client.valid_in_scene,poses_,[name],qs_))
+            if not rows_:return False
+            placement_previews[(name,side)] = dict(slot=slot,yaw=yaw,q=rows_[0]['q'],held=held_.copy())
+            return True
         for slot in free_of(side, ch[1]):                              # any free slot (a 66 mm grip: neighbours empty)
-            for yaw in (0.0, np.pi):
+            for yaw in bin_slots.yaws(slot):
                 T_slot = np.eye(4)
                 T_slot[:3, :3] = R.from_euler("z", yaw).as_matrix()
                 T_slot[:3, 3] = [slot[0], slot[1], skills.BIN_FLOOR + RELEASE_UP]
@@ -1217,16 +1606,18 @@ def run(bench, job):
                     moving_ = kit.ARM[side] + list(TORSO_KEYS)
                     travel_ = max(abs(sol_.get(k, seed_[k]) - ch[4][k]) * (0.6 if k == f"{side}_arm_6" else 1.0) for k in moving_)
                     if k_s < len(tab_) or travel_ <= 2.0:              # as place() takes it: a table pose, or no joint swinging round (> ~115 deg)
-                        return True
+                        if feasible_({**seed_,**sol_},E_pl):
+                            return True
         for slot in free_of(side, ch[1]):                              # last: the global IK, as placing itself does
-            for yaw in (0.0, np.pi):
+            for yaw in bin_slots.yaws(slot):
                 T_slot = np.eye(4)
                 T_slot[:3, :3] = R.from_euler("z", yaw).as_matrix()
                 T_slot[:3, 3] = [slot[0], slot[1], skills.BIN_FLOOR + RELEASE_UP]
                 q_h = {**q, **{k: RB.WORK[k] for k in HOME_KEYS}}
                 sol_ = kit.wait(curobo_client.ik, q_h, {f"ee_{side}": T_slot @ inv(held_), f"ee_{o_}": ik.ee_pose(o_, q_h)})
                 if sol_ is not None and max(abs(sol_.get(k, ch[4][k]) - ch[4][k]) for k in kit.ARM[side]) <= 2.0:
-                    return True
+                    if feasible_({**q_h,**sol_},T_slot@inv(held_)):
+                        return True
         return False
 
     # ---- put a held socket back where it lay (a step after the pick failed)
@@ -1236,14 +1627,24 @@ def run(bench, job):
         E_rest[2, 3] += 0.005
         E_above = E_rest.copy()
         E_above[2, 3] += 0.12
+        boxes = None
+        if name.endswith('_socket'):
+            centre = np.eye(4); centre[2,3] = .0195
+            boxes = {sd:(h @ centre,(.084,.066,.039))
+                     for n,(sd,h) in HOLD.items() if n.endswith('_socket')}
+            boxes[side] = (held @ centre,(.084,.066,.039))
         kit.obstacles([name, *also_held])
         kit.note = f"{side}: set {name} back down"
-        q2, ok = kit.go_pose(q, side, E_above, kit.closed(side, width))
+        q2, ok = kit.go_pose(q, side, E_above, kit.closed(side, width), boxes)
         if not ok:
             return False
         q = q2
         kit.plan("set_tight", True)
-        q, ok = kit.straight(q, side, E_above, E_rest, kit.closed(side, width), tmin=0.5)
+        q, ok = kit.straight(q, side, E_above, E_rest, kit.closed(side, width), boxes, tmin=0.5)
+        if not ok and name.endswith('_socket'):
+            kit.plan("set_tight", False)
+            out.append(f"   {name}: set-back descent blocked; keeping the grip and held pose")
+            return False
         q = kit.drive(q, {**q, **kit.opened(side)}, 10)
         HOLD.pop(name, None)
         EST[name] = T_rest.copy()                                      # where it was set down
@@ -1272,11 +1673,16 @@ def run(bench, job):
         return False
 
     # ---- a socket on its side / standing: grip the horizontal pair that is not its axis, turn it 90 deg about the fingers, drop it from 2 cm
-    def flip_drop(name):
+    def flip_drop_once(name):
         """Plan first, then move: for each hand, a grasp, the lift and a tilt that lands it face-up (face-down only if no hand can tip it face-up).
         Only a plan that works end to end is executed (no picking up just to put it back)."""
         nonlocal q
-        T_rest = kit.true_T(name)
+        if name in retries.blocked:
+            return False
+        head_consume(name)
+        T_rest = kit.true_T(name).copy()
+        if rest_of(T_rest) in ('up','down'):
+            return False
         Rm = T_rest[:3, :3]
         ax = "x" if abs(Rm[2, 0]) < abs(Rm[2, 1]) else "y"            # the more horizontal of the socket's x / y: turning about it stands the axis up
         near = "left" if T_rest[1, 3] > 0 else "right"
@@ -1312,6 +1718,9 @@ def run(bench, job):
         spots = spots_of[near]
         plan_ = None
         why_flip = []
+        body_candidates = []
+        body_plans = []
+        body_torso = None
         for want_up in (True,):                                          # face-up only (face-down would need a handover; leave it if no hand can tip it face-up)
             for side in arms:
                 o_ = "right" if side == "left" else "left"
@@ -1348,6 +1757,8 @@ def run(bench, job):
                                 E_t, zz = tilt_of(E_mv, deg, sgn, T_mv, ctr0 + d_ + np.array([0, 0, lift]))
                                 if (zz > 0) != want_up or abs(zz) < np.sin(np.radians(deg)) - 0.05:
                                     continue
+                                body_candidates.append(dict(side=side,start=mv_p[-1],target=E_t,held=inv(Tg)@T_rest))
+                                body_plans.append((side,want_up,deg,sgn,d_,ch,lift))
                                 if ik.solve(side, E_t, mv_p[-1], iters=150) is None:   # the tilted end itself out of reach: not this one
                                     continue
                                 if kit.plan("straight", side, mv_p[-1], E_mv, E_t, 0.01):
@@ -1363,6 +1774,12 @@ def run(bench, job):
                     break
             if plan_:
                 break
+        if plan_ is None and body_candidates:
+            body_plan = kit.plan('turnover_body',body_candidates)
+            if body_plan is not None:
+                plan_ = body_plans[body_plan['index']]
+                body_torso = body_plan['torso']
+                out.append(f'TURNOVER BODY {name}: fixed torso could not tilt; load-safe mesh-checked posture {body_torso}, {body_plan["checked"]} IK candidates')
         if plan_ is None:
             out.append(f"   {name}: no hand can pick it and tip it over (left where it is) [{'; '.join(why_flip[:6])}; {len(spots)} free spots]")
             for s_ in ("left", "right"):                               # why: each hand's grasp search, reasons logged
@@ -1370,7 +1787,9 @@ def run(bench, job):
                     out.append(f"      ({s_}: no grasp at all)")
             return False
         side, want_up, deg, sgn, d_, ch_, lift_ = plan_
-        r = pick(side, name, axes=(ax,), first=ch_, lift_to=lift_)      # lifted exactly as planned: the tilt starts where it was worked out
+        if plan_updated(name,ch_,'flip_planning'):
+            raise ChangedTurnoverPose(name)
+        r = pick(side, name, axes=(ax,), first=ch_, lift_to=lift_,expected_pose=T_rest)
         if r is None:
             out.append(f"   {name}: the planned pick did not work")
             return False
@@ -1382,7 +1801,7 @@ def run(bench, job):
             kit.note = f"{side}: carry {name} to a free spot"
             q, ok = kit.straight(q, side, E0, E1, kit.closed(side, width), step=0.015, tmin=0.5)
             out.append(f"   {name}: carried {np.linalg.norm(d_) * 100:.0f} cm to a free spot to tip it over")
-        E = ik.ee_pose(side, q)
+        E = ik.ee_pose(side, kit.q_now() if body_torso is not None else q)
         Tn = kit.true_T(name)
         ctr = Tn[:3, 3] + Tn[:3, :3] @ np.array([0, 0, grasp.MID["socket"]])
         for deg_, sgn_ in [(deg, sgn)] + [(d_, s_) for d_ in (40, 55, 70) for s_ in (1.0, -1.0) if (d_, s_) != (deg, sgn)]:
@@ -1390,10 +1809,30 @@ def run(bench, job):
             if (zz > 0) != want_up or abs(zz) < np.sin(np.radians(deg_)) - 0.05:
                 continue
             kit.note = f"{side}: tilt {name} {deg_} deg and drop it"
-            q2, ok = kit.straight(q, side, E, E_t, kit.closed(side, width), step=0.01, tmin=0.6)   # local only: a global IK here crossed the arms
+            if body_torso is not None:
+                # Rebuild from the measured grip, not the pre-pick nominal box.
+                measured = kit.q_now()
+                actual_held = HOLD[name][1]
+                actual_plan = kit.plan('turnover_body',[dict(side=side,start=measured,target=E_t,held=actual_held)],(body_torso,))
+                if actual_plan is None:
+                    continue
+                route = actual_plan['route']
+                q2 = kit.move(measured,{'left':route,'right':route},kit.closed(side,width),actual_plan['held_boxes'])
+                observed = ik.ee_pose(side,kit.q_now())
+                angle = R.from_matrix(observed[:3,:3].T@E_t[:3,:3]).magnitude()
+                ok = q2 is not measured and np.linalg.norm(observed[:3,3]-E_t[:3,3])<.01 and angle<np.radians(5.)
+                if not ok:
+                    q = q2
+                    E = ik.ee_pose(side,kit.q_now())
+                    Tn = kit.true_T(name)
+                    ctr = Tn[:3,3]+Tn[:3,:3]@np.array([0,0,grasp.MID['socket']])
+            else:
+                q2, ok = kit.straight(q, side, E, E_t, kit.closed(side, width), step=0.01, tmin=0.6)   # local only: a global IK here crossed the arms
             if not ok or q2 is q:
                 continue
             q = q2
+            T_release = ik.ee_pose(side, kit.q_now()) @ HOLD[name][1]
+            pending_drop[name] = (T_release[:3,3] + .0195*T_release[:3,2])[:2].copy()
             q = kit.drive(q, {**q, **kit.opened(side)}, 10)
             HOLD.pop(name, None)
             EST.pop(name, None)                                        # fell: where it lies now is measured by the next look
@@ -1402,7 +1841,7 @@ def run(bench, job):
             E_u[2, 3] += 0.08                                          # straight up first (open fingers pass the fallen socket), then away
             q, _ = kit.straight(q, side, ik.ee_pose(side, q), E_u, kit.opened(side), step=0.015)
             E_b = ik.ee_pose(side, q)
-            E_b[:3, 3] -= 0.06 * (E_b[:3, :3] @ np.array([0, 0, 1.0]))
+            E_b[:3, 3] -= 0.06 * E_b[:3, 2]
             q, _ = kit.straight(q, side, ik.ee_pose(side, q), E_b, kit.opened(side), step=0.015)
             out.append(f"   {name}: {side} hand tilted it {deg_} deg and dropped it (truth, log only: {rest_of(GT(name))})")
             LAST_TILT[0] = side
@@ -1418,8 +1857,29 @@ def run(bench, job):
         q, _ = kit.straight(q, side, ik.ee_pose(side, q), E_u, kit.opened(side), step=0.015)
         out.append(f"   {name}: planned tilt failed, set back down")
         return False
+    def flip_drop(name):
+        nonlocal q
+        # An observation update before closure is not a failed physical grasp.
+        # Rebuild the entire pick/lift/tilt chain once from the existing newest
+        # pose. Actual grasp failures still use the deferred retry mechanism.
+        for attempt in range(2):
+            try:
+                return flip_drop_once(name)
+            except ChangedTurnoverPose:
+                q = kit.q_now()
+                if name in HOLD or name in retries.blocked:
+                    return False
+                head_consume(name)
+                if rest_of(kit.true_T(name)) not in ('side','standing'):
+                    return False  # ordinary up/down flow handles the new state
+                if attempt == 0:
+                    out.append(f'TURNOVER REPLAN {name}: current observed pose; rebuild pick and tilt, no rescan')
+                else:
+                    out.append(f'TURNOVER REPLAN {name}: pose changed twice; no closure on stale target')
+        return False
+
     # ---- the flow
-    socks = [n for n in kit.PARTS if n.endswith("_socket")]          # all five (dual too); the bin takes four
+    socks = [n for n in kit.PARTS if n.endswith("_socket")]
     rest = {n: rest_of(kit.true_T(n)) if (n in EST or n in HOLD) else "unseen" for n in socks}
     out.append("sockets: " + ", ".join(f"{n.rsplit('_', 1)[0]} {r}" for n, r in rest.items()))
     in_bin = []
@@ -1430,209 +1890,317 @@ def run(bench, job):
         for n, T_b in zip(names_, BIN_SET):
             EST[n] = T_b
         in_bin = list(names_)
-        used.extend(tuple(v) for v in skills.SLOTS.values())
+        used.extend(tuple(T_b[:2,3]) for T_b in BIN_SET)
         PLACED.update(in_bin)
     halted = False                                                     # a socket is stuck in a hand: nothing more this phase
+    side_only_finish = False
     tried = set()
     flips = 0
-    for pass_ in range(1, 8):                                          # after pass 1: turn ONE over, put it straight in, again only while a slot is free
-        if pass_ > 1:
-            todo = [n for n in socks if n not in in_bin and n not in tried and n in EST and rest_of(kit.true_T(n)) in ("side", "standing")]
-            if halted or len(in_bin) >= GOAL or not todo or flips >= 6:
+    defer_relays = True
+    relay_pending = set()
+
+    def refresh_sockets():
+        updates=head_checkpoint()
+        for update in updates:
+            tried.discard(update['name'])  # an earlier failed attempt does not describe a newly observed pose
+        rest.update({n:rest_of(kit.true_T(n)) if n in EST or n in HOLD else 'unseen' for n in socks})
+
+    def socket_phase_done():
+        nonlocal side_only_finish
+        if len(in_bin) >= GOAL:
+            return True
+        if not halted and socket_priority.remaining_are_sideways(socks,in_bin,rest,HOLD,limit=side_limit):
+            if not side_only_finish:
+                out.append(f'SOCKET PHASE -> PEGS: side={side_limit}; remaining sockets '+
+                           ', '.join(n for n in socks if n not in in_bin)+' are all side; skip tipping')
+            side_only_finish = True
+        return side_only_finish
+
+    def resume_failed_sockets():
+        if not retries.pending or HOLD:
+            return False
+        head_checkpoint()
+        pending=[n for n in retries.pending if n not in in_bin]
+        if not pending:
+            return False
+        if any(n not in EST or not retries.fresh(n,observed_at) for n in pending):
+            out.append('SOCKET RETRY RESCAN: other socket attempts finished; '+', '.join(pending))
+            look('retry failed sockets',cam='head')
+            head_checkpoint()
+        ready=retries.release(observed_at,EST,in_bin)
+        for name in ready:
+            SLIPPED.difference_update({item for item in SLIPPED if item[0]==name})
+        for name in pending:
+            out.append(f'SOCKET RETRY {"READY" if name in ready else "SKIP"} {name}: '
+                       + ('post-failure pose, fresh grasp planning' if name in ready else 'no valid post-failure pose'))
+        return bool(ready)
+
+    # Finish the ordinary socket work before allowing a failed physical grasp again.
+    # Each socket gets at most one additional attempt; scans occur only at this boundary.
+    for retry_round in range(len(socks)+1):
+        if retry_round:
+            if halted or socket_phase_done() or not resume_failed_sockets():
                 break
-            turned = False
-            for n in todo:
-                flips += 1
-                if flip_drop(n):
-                    turned = True
+            flips = 0
+            tried.clear()
+        for pass_ in range(1, 8):                                          # after pass 1: turn ONE over, put it straight in, again only while a slot is free
+            refresh_sockets()
+            if halted or socket_phase_done():
+                break
+            if pass_ > 1 and not any(rest.get(n) in ('up','down') and n not in in_bin and n not in tried and n not in relay_pending and n not in retries.blocked for n in socks):
+                # A neighbour knocked flat can be handled directly on the next
+                # pass. Do not terminate after trying to tip a different socket.
+                todo = [n for n in socks if n not in in_bin and n not in tried and n not in retries.blocked and n in EST and rest_of(kit.true_T(n)) in ("side", "standing")]
+                if halted or len(in_bin) >= GOAL:
                     break
-            if not turned:                                             # nothing could be turned over: the table is as it was, the same tries would fail again
-                break
-            look("after turning one over", clear=LAST_TILT[0], cam="left")
-            rest = {n: rest_of(kit.true_T(n)) if (n in EST or n in HOLD) else "unseen" for n in socks}
-            out.append("after turning over: " + ", ".join(f"{n.rsplit('_', 1)[0]} {r}" for n, r in rest.items() if n not in in_bin))
-        ups_ = [n for n in socks if rest[n] == "up"]
-        tried = set()
-        while not halted and free_of("left") and free_of("right"):         # 0. two face-up: one per hand, both at once (if both grasps and the two arms clear)
-            left_ = [n_ for n_ in ups_ if n_ not in in_bin and n_ not in tried]
-            if len(left_) < 2:
-                break
-            got = None
-            rests_ = {n_: kit.true_T(n_) for n_ in left_}
-            for nl in sorted(left_, key=lambda n_: -kit.true_T(n_)[1, 3]):   # the left hand from the left side of the table
-                for nr in sorted([n_ for n_ in left_ if n_ != nl], key=lambda n_: kit.true_T(n_)[1, 3]):
-                    got = pick_both(nl, nr)
+                turned = False
+                for n in (todo if flips < 6 else ()):
+                    flips += 1
+                    if flip_drop(n):
+                        turned = True
+                        break
+                if not turned:                                             # nothing could be turned over: the table is as it was, the same tries would fail again
+                    refresh_sockets()
+                    if any(rest.get(n) in ('up','down') and n not in in_bin and n not in tried and n not in relay_pending and n not in retries.blocked for n in socks):
+                        continue
+                    if relay_pending:
+                        defer_relays = False
+                        out.append('RELAY RESUME: alternative turnovers exhausted; '+', '.join(sorted(relay_pending)))
+                        relay_pending.clear()
+                    else:
+                        break
+                if turned:
+                    # Existing rescan uses the head: post-turn overhead wrist CNN axes
+                    # can be nearly horizontal and snap to the wrong opening sign.
+                    look("after turning one over", clear=LAST_TILT[0], cam="head")
+                    rest = {n: rest_of(kit.true_T(n)) if (n in EST or n in HOLD) else "unseen" for n in socks}
+                    out.append("after turning over: " + ", ".join(f"{n.rsplit('_', 1)[0]} {r}" for n, r in rest.items() if n not in in_bin))
+            ups_ = [n for n in socks if rest[n] == "up"]
+            tried = set()
+            while not halted and GOAL-len(in_bin) >= 2 and not socket_phase_done() and free_of("left") and free_of("right"):  # never pick past the requested bin count
+                refresh_sockets()
+                ups_ = [n for n in socks if rest[n]=='up']
+                left_ = [n_ for n_ in ups_ if n_ not in in_bin and n_ not in tried and n_ not in retries.blocked]
+                if len(left_) < 2:
+                    break
+                got = None
+                rests_ = {n_: kit.true_T(n_) for n_ in left_}
+                for nl in sorted(left_, key=lambda n_: -kit.true_T(n_)[1, 3]):   # the left hand from the left side of the table
+                    for nr in sorted([n_ for n_ in left_ if n_ != nl], key=lambda n_: kit.true_T(n_)[1, 3]):
+                        head_consume(nl,nr)
+                        refresh_sockets()
+                        if rest[nl]!='up' or rest[nr]!='up' or {nl,nr}&retries.blocked:
+                            continue
+                        rests_.update({nl:kit.true_T(nl).copy(),nr:kit.true_T(nr).copy()})
+                        got = pick_both(nl, nr)
+                        if got is not None:
+                            break
                     if got is not None:
                         break
-                if got is not None:
+                if got is None:
                     break
-            if got is None:
-                break
-            tried |= {v[0] for v in got.values()}
-            if got:
-                res2 = place_both(got)
-                if res2 is None:                                           # no joint move: one hand at a time, still holding
-                    res2 = {}
-                    for s_, (n_, w_, h_) in got.items():
-                        res2[s_] = place(s_, n_, w_, h_, also_held=[v[0] for o_, v in got.items() if o_ != s_ and res2.get(o_) is None])
-                in_bin += [got[s_][0] for s_, ok_ in res2.items() if ok_]
-                stuck = {s_: got[s_] for s_ in got if res2.get(s_) is None}   # still in a hand: put back where it lay (never dropped)
-                for s_ in list(stuck):
-                    n_, w_, h_ = stuck[s_]
-                    if set_back(s_, n_, w_, h_, rests_[n_], also_held=[v[0] for o_, v in stuck.items() if o_ != s_]):
-                        del stuck[s_]
-                if stuck:
-                    kit.note = "both home"
-                    q, _ = kit.go(q, {k: RB.WORK[k] for k in HOME_KEYS},
-                                  {**kit.opened("left"), **kit.opened("right"), **{k: v for s_, v_ in stuck.items() for k, v in kit.closed(s_, v_[1]).items()}})
-                    out.append(f"   {[v[0] for v in stuck.values()]}: still in hand, socket phase stopped")
-                    halted = True
-        for n in [n for n in socks if rest[n] == "up" and n not in in_bin and n not in tried and not halted]:   # 1. face-up: straight in, one hand
-            if len(in_bin) >= GOAL:
-                break
-            T_rest1 = kit.true_T(n)
-            first = "left" if free_of("left") else "right"             # the arm on a free slot's side first
-            r = None
-            for arm in (first, "right" if first == "left" else "left"):
-                ch_ = can_place(arm, n)                                # plan first: a hand that could not then reach a free slot does not pick it up
-                if ch_ is None:
+                tried |= {v[0] for v in got.values()}
+                if got:
+                    res2 = place_both(got)
+                    if res2 is None:                                           # no joint move: one hand at a time, still holding
+                        res2 = {}
+                        for s_, (n_, w_, h_) in got.items():
+                            res2[s_] = place(s_, n_, w_, h_, also_held=[v[0] for o_, v in got.items() if o_ != s_ and res2.get(o_) is None])
+                    in_bin += [got[s_][0] for s_, ok_ in res2.items() if ok_]
+                    stuck = {s_: got[s_] for s_ in got if res2.get(s_) is None}   # still in a hand: put back where it lay (never dropped)
+                    for s_ in list(stuck):
+                        n_, w_, h_ = stuck[s_]
+                        if set_back(s_, n_, w_, h_, rests_[n_], also_held=[v[0] for o_, v in stuck.items() if o_ != s_]):
+                            del stuck[s_]
+                    if stuck:
+                        kit.note = "both home"
+                        q, _ = kit.go(q, {k: RB.WORK[k] for k in HOME_KEYS},
+                                      {**kit.opened("left"), **kit.opened("right"), **{k: v for s_, v_ in stuck.items() for k, v in kit.closed(s_, v_[1]).items()}})
+                        out.append(f"   {[v[0] for v in stuck.values()]}: still in hand, socket phase stopped")
+                        halted = True
+            for n in socks:                                                # 1. face-up: straight in, one hand
+                refresh_sockets()
+                if socket_phase_done():
+                    break
+                if rest[n] != 'up' or n in in_bin or n in tried or n in retries.blocked or halted:
                     continue
-                r = pick(arm, n, to_slot=True, first=ch_)
-                if r is not None:
+                if len(in_bin) >= GOAL:
                     break
-            if r is None:                                              # neither hand both picks it and reaches a free slot: moved to the middle by the one that picks it,
-                for g_ in ("left", "right"):                           # then put in by the one that reaches the slot
-                    o_r = "right" if g_ == "left" else "left"
-                    if not free_of(o_r) or grasp_plan(g_, n, q, quiet=True) is None:
-                        continue
-                    T_r0 = kit.true_T(n).copy()
-                    r_g = pick(g_, n)
-                    if r_g is None:
-                        out.append(f"   {n}: relay: the {g_} hand could not pick it")
-                        continue
-                    others_ = [kit.true_T(m)[:2, 3] for m in kit.PARTS if m != n and abs(kit.true_T(m)[0, 3]) < 0.6]
-                    moved_ = False
-                    grid_ = sorted(((x_s, y_s) for x_s in np.arange(0.40, 0.53, 0.03) for y_s in np.arange(-0.12, 0.13, 0.03)), key=lambda v: abs(v[1]))
-                    for xy_ in [v for clr_ in (0.15, 0.12) for v in grid_ if all(np.linalg.norm(np.array(v) - o) >= clr_ for o in others_)]:   # room for a centred grasp by the other hand, else less
-                        T_m = kit.true_T(n).copy()
-                        T_m[:3, 3] = [xy_[0], xy_[1], TABLE]
-                        if set_back(g_, n, r_g[1], r_g[2], T_m):
-                            moved_ = True
-                            break
-                    if not moved_:
-                        out.append(f"   {n}: relay: no free middle spot to set it on (still held: set back)")
-                        set_back(g_, n, r_g[1], r_g[2], T_r0)
-                        continue
-                    out.append(f"   {n}: face-up, handed on: the {g_} hand set it in the middle for the {o_r} hand")
-                    q, _ = kit.go(q, {k: RB.WORK[k] for k in kit.ARM[g_]}, kit.opened(g_))
-                    ch_r = can_place(o_r, n)
-                    r = pick(o_r, n, to_slot=True, first=ch_r) if ch_r is not None else None
-                    if r is not None:
-                        arm = o_r
-                    break
-            if r is None:
-                out.append(f"   {n}: face-up at {np.round(kit.true_T(n)[:2, 3], 3)}, but no hand has a grasp + lift + free slot for it (grasps: left {[c_ is not None for c_ in [grasp_plan('left', n, q, quiet=True, axes=a_) for a_ in ('x', 'y')]]}, right {[c_ is not None for c_ in [grasp_plan('right', n, q, quiet=True, axes=a_) for a_ in ('x', 'y')]]}; free left {free_of('left')}, right {free_of('right')})")
-                tried.add(n)
-                continue
-            res = place(arm, n, r[1], r[2])
-            width_h = r[1]
-            if res:
-                in_bin.append(n)
-            elif res is None and set_back(arm, n, width_h, r[2], T_rest1):   # no slot reachable: put it back where it lay
-                tried.add(n)
-            elif res is None and drop_free(arm, n, width_h, r[2]):
-                tried.add(n)
-            elif res is None:                                              # still held: never drop it on the way home
-                q, _ = kit.go(q, {k: RB.WORK[k] for k in HOME_KEYS}, {**kit.opened("left" if arm == "right" else "right"), **kit.closed(arm, width_h)})
-                out.append(f"   {n}: still in the {arm} hand (no slot reachable), socket phase stopped")
-                halted = True
-                break
-        for n in [n for n in socks if rest[n] == "down" and n not in in_bin and n not in tried]:                  # 2. not enough: face-down by the frontal handover
-            if len(in_bin) >= GOAL or halted:
-                break
-            T_rest_ = kit.true_T(n)
-            fr_ = free_of("left") or free_of("right") or []
-            A_ = "right" if fr_ and np.mean([v[1] for v in fr_]) > 0 else "left"   # B is the hand on the side of the free slots (it reaches them); A gives
-            r, relay = None, False
-            for relay_ok in (False, True):                             # a relay: B has no slot, so it sets the socket down face-up in the middle and A puts it in
-                for A_try in (A_, "right" if A_ == "left" else "left"):
-                    B_try = "right" if A_try == "left" else "left"
-                    if not (free_of(B_try) or (relay_ok and free_of(A_try))):
-                        continue
-                    o_ = B_try
-                    ch_ = grasp_plan(A_try, n, {**q, **{k: RB.WORK[k] for k in kit.ARM[o_]}}, quiet=True, axes=HO_AXES)
+                head_consume(n)
+                refresh_sockets()
+                if rest[n]!='up':
+                    continue
+                T_rest1 = kit.true_T(n)
+                first = "left" if free_of("left") else "right"             # the arm on a free slot's side first
+                r = None
+                for arm in (first, "right" if first == "left" else "left"):
+                    ch_ = can_place(arm, n)                                # plan first: a hand that could not then reach a free slot does not pick it up
                     if ch_ is None:
                         continue
-                    w_taker = grasp.WIDTH["socket"]["y" if ch_[0] == "x" else "x"]   # B closes on the pair A does not hold
-                    if not free_of(B_try, w_taker) and not relay_ok:   # B could not set it down with that grip: not this way (unless relayed)
-                        out.append(f"   {n}: {B_try} hand would take it on its {'66' if w_taker < 0.07 else '84'} mm pair with no slot for that: not handed over this way")
-                        continue
-                    relay = not free_of(B_try, w_taker)
-                    A_ = A_try
-                    r = pick(A_, n, axes=HO_AXES, first=ch_)           # A on the y pair if it can, so B gets the x pair (fingers along the row in the bin)
-                    break
-                if r is not None:
-                    break
-            if r is not None and relay:
-                out.append(f"   {n}: relayed: {A_} hand gives it, the other turns it face-up and sets it down in the middle, {A_} puts it in")
-            if r is None:
-                out.append(f"   {n}: face-down, but no handover way works (no giver grasp, or no taker slot)")
-                for s_ in ("left", "right"):
-                    if grasp_plan(s_, n, q, axes=HO_AXES) is None:
-                        out.append(f"      ({s_}: no grasp at all)")
-                tried.add(n)
-                continue
-            B_ = "right" if A_ == "left" else "left"
-            hb = handover(n, r[1], r[2], A=A_)
-            if hb is None and set_back(A_, n, r[1], r[2], T_rest_):    # no handover: put it back where it lay, try the next
-                tried.add(n)
-                continue
-            res = place(B_, n, hb[0], hb[1], {k: RB.WORK[k] for k in kit.ARM[A_]}, hb[2], "handover") if hb and not relay else None
-            holder, wh = (B_, hb[0]) if hb else (A_, r[1])            # a failed handover leaves it in A's hand
-            if res is None and hb:                                     # B holds it opening up: set it down so where it lay (face-up next pass)
-                kit.obstacles([n])
-                kit.note = f"{A_} hand away from the handover spot"     # A is still right at B's hand (its back-off was not played): move it home first
-                pa_ = hb[2].get(A_) or []
-                if pa_:
-                    q = kit.move(q, {A_: pa_}, {**kit.opened(A_), **kit.closed(B_, hb[0])}, None, 0.5)
-                q, _ = kit.go(q, {k: RB.WORK[k] for k in kit.ARM[A_]}, {**kit.opened(A_), **kit.closed(B_, hb[0])})
-                Tb_ = kit.true_T(n)
-                held_b_ = inv(ik.ee_pose(B_, kit.q_now())) @ Tb_
-                sA_ = 1.0 if A_ == "left" else -1.0
-                others_ = [kit.true_T(m)[:2, 3] for m in kit.PARTS if m != n and abs(kit.true_T(m)[0, 3]) < 1.5]
-                downs_ = ([np.array([x_, sA_ * y_]) for y_ in (0.0, 0.05, 0.10) for x_ in (0.45, 0.40, 0.50)] if relay else []) + [T_rest_[:2, 3]]
-                downs_ = [d_ for d_ in downs_ if all(np.linalg.norm(d_ - o_) > 0.11 for o_ in others_)] or [T_rest_[:2, 3]]
-                put_ = False
-                for d_ in downs_:                                      # relay: the middle (both hands reach), else where it lay
-                    T_up_ = np.eye(4)
-                    T_up_[:3, :3] = Tb_[:3, :3]
-                    T_up_[:3, 3] = [d_[0], d_[1], TABLE]
-                    if set_back(B_, n, hb[0], held_b_, T_up_):
-                        put_ = True
+                    r = pick(arm, n, to_slot=True, first=ch_)
+                    if r is not None or n in retries.blocked:
                         break
-                if put_ and relay:                                     # now face-up in the middle: A takes it straight into its slot
-                    ch_r = can_place(A_, n)
-                    r_r = pick(A_, n, to_slot=True, first=ch_r) if ch_r is not None else None
-                    res_r = place(A_, n, r_r[1], r_r[2]) if r_r is not None else None
-                    if res_r:
-                        in_bin.append(n)
-                        continue
-                    if r_r is not None and res_r is None:
-                        set_back(A_, n, r_r[1], r_r[2], T_up_)
-                    out.append(f"   {n}: relay: {A_} hand could not put it in from the middle")
-                if put_:
+                if n in retries.blocked:
                     tried.add(n)
                     continue
-            if res:
-                in_bin.append(n)
-            elif res is None and drop_free(holder, n, wh, inv(ik.ee_pose(holder, kit.q_now())) @ kit.true_T(n)):
-                tried.add(n)
-            elif res is None:                                              # still held: never drop it on the way home; stop the socket phase here
-                q, _ = kit.go(q, {k: RB.WORK[k] for k in HOME_KEYS},
-                              {**kit.opened("right" if holder == "left" else "left"), **kit.closed(holder, wh)})
-                out.append(f"   {n}: still in the {holder} hand, socket phase stopped")
-                halted = True
-                break
+                if r is None:                                              # neither hand both picks it and reaches a free slot: moved to the middle by the one that picks it,
+                    for g_ in ("left", "right"):                           # then put in by the one that reaches the slot
+                        o_r = "right" if g_ == "left" else "left"
+                        if not free_of(o_r) or grasp_plan(g_, n, q, quiet=True) is None:
+                            continue
+                        T_r0 = kit.true_T(n).copy()
+                        r_g = pick(g_, n)
+                        if r_g is None:
+                            out.append(f"   {n}: relay: the {g_} hand could not pick it")
+                            if n in retries.blocked:
+                                break
+                            continue
+                        others_ = [kit.true_T(m)[:2, 3] for m in kit.PARTS if m != n and abs(kit.true_T(m)[0, 3]) < 0.6]
+                        moved_ = False
+                        grid_ = sorted(((x_s, y_s) for x_s in np.arange(0.40, 0.53, 0.03) for y_s in np.arange(-0.12, 0.13, 0.03)), key=lambda v: abs(v[1]))
+                        for xy_ in [v for clr_ in (0.15, 0.12) for v in grid_ if all(np.linalg.norm(np.array(v) - o) >= clr_ for o in others_)]:   # room for a centred grasp by the other hand, else less
+                            T_m = kit.true_T(n).copy()
+                            T_m[:3, 3] = [xy_[0], xy_[1], TABLE]
+                            if set_back(g_, n, r_g[1], r_g[2], T_m):
+                                moved_ = True
+                                break
+                        if not moved_:
+                            out.append(f"   {n}: relay: no free middle spot to set it on (still held: set back)")
+                            if not set_back(g_, n, r_g[1], r_g[2], T_r0):
+                                halted = True
+                                out.append(f"   {n}: relay set-back blocked; socket phase stopped with grip held")
+                                break
+                            continue
+                        out.append(f"   {n}: face-up, handed on: the {g_} hand set it in the middle for the {o_r} hand")
+                        q, _ = kit.go(q, {k: RB.WORK[k] for k in kit.ARM[g_]}, kit.opened(g_))
+                        ch_r = can_place(o_r, n)
+                        r = pick(o_r, n, to_slot=True, first=ch_r) if ch_r is not None else None
+                        if r is not None:
+                            arm = o_r
+                        break
+                if r is None:
+                    out.append(f"   {n}: face-up at {np.round(kit.true_T(n)[:2, 3], 3)}, but no hand has a grasp + lift + free slot for it (grasps: left {[c_ is not None for c_ in [grasp_plan('left', n, q, quiet=True, axes=a_) for a_ in ('x', 'y')]]}, right {[c_ is not None for c_ in [grasp_plan('right', n, q, quiet=True, axes=a_) for a_ in ('x', 'y')]]}; free left {free_of('left')}, right {free_of('right')})")
+                    tried.add(n)
+                    continue
+                res = place(arm, n, r[1], r[2])
+                width_h = r[1]
+                if res:
+                    in_bin.append(n)
+                elif res is None and set_back(arm, n, width_h, r[2], T_rest1):   # no slot reachable: put it back where it lay
+                    tried.add(n)
+                elif res is None and drop_free(arm, n, width_h, r[2]):
+                    tried.add(n)
+                elif res is None:                                              # still held: never drop it on the way home
+                    q, _ = kit.go(q, {k: RB.WORK[k] for k in HOME_KEYS}, {**kit.opened("left" if arm == "right" else "right"), **kit.closed(arm, width_h)})
+                    out.append(f"   {n}: still in the {arm} hand (no slot reachable), socket phase stopped")
+                    halted = True
+                    break
+            for n in socks:                                                # 2. face-down by the frontal handover
+                refresh_sockets()
+                if socket_phase_done():
+                    break
+                if rest[n] != 'down' or n in in_bin or n in tried or n in retries.blocked:
+                    continue
+                if len(in_bin) >= GOAL or halted:
+                    break
+                head_consume(n)
+                refresh_sockets()
+                if rest[n]!='down':
+                    continue
+                T_rest_ = kit.true_T(n)
+                fr_ = free_of("left") or free_of("right") or []
+                A_ = "right" if fr_ and np.mean([v[1] for v in fr_]) > 0 else "left"   # B is the hand on the side of the free slots (it reaches them); A gives
+                r, relay = None, False
+                deferred_for_turnover = False
+                for relay_ok in (False, True):                             # a relay: B has no slot, so it sets the socket down face-up in the middle and A puts it in
+                    for A_try in (A_, "right" if A_ == "left" else "left"):
+                        B_try = "right" if A_try == "left" else "left"
+                        if not (free_of(B_try) or (relay_ok and free_of(A_try))):
+                            continue
+                        o_ = B_try
+                        ch_ = grasp_plan(A_try, n, {**q, **{k: RB.WORK[k] for k in kit.ARM[o_]}}, quiet=True, axes=HO_AXES)
+                        if ch_ is None:
+                            continue
+                        w_taker = grasp.WIDTH["socket"]["y" if ch_[0] == "x" else "x"]   # B closes on the pair A does not hold
+                        if not free_of(B_try, w_taker) and not relay_ok:   # B could not set it down with that grip: not this way (unless relayed)
+                            out.append(f"   {n}: {B_try} hand would take it on its {'66' if w_taker < 0.07 else '84'} mm pair with no slot for that: not handed over this way")
+                            continue
+                        relay = not free_of(B_try, w_taker)
+                        alternatives = socket_priority.turnover_alternatives(n,socks,in_bin,rest,retries.blocked)
+                        if relay and defer_relays and alternatives:
+                            relay_pending.add(n)
+                            deferred_for_turnover = True
+                            out.append(f'RELAY DEFER {n}: clear '+', '.join(alternatives)+' first; no grasp executed')
+                            break
+                        relay_pending.discard(n)
+                        A_ = A_try
+                        r = pick(A_, n, axes=HO_AXES, first=ch_)           # A on the y pair if it can, so B gets the x pair (fingers along the row in the bin)
+                        break
+                    if r is not None or n in retries.blocked or deferred_for_turnover:
+                        break
+                if deferred_for_turnover:
+                    tried.add(n)
+                    continue
+                if r is not None and relay:
+                    out.append(f"   {n}: relayed: {A_} hand gives it, the other turns it face-up and sets it down in the middle, {A_} puts it in")
+                if r is None:
+                    out.append(f"   {n}: face-down, but no handover way works (no giver grasp, or no taker slot)")
+                    for s_ in ("left", "right"):
+                        if grasp_plan(s_, n, q, axes=HO_AXES) is None:
+                            out.append(f"      ({s_}: no grasp at all)")
+                    tried.add(n)
+                    continue
+                B_ = "right" if A_ == "left" else "left"
+                hb = handover(n, r[1], r[2], A=A_)
+                if hb is None and set_back(A_, n, r[1], r[2], T_rest_):    # no handover: put it back where it lay, try the next
+                    tried.add(n)
+                    continue
+                res = place(B_, n, hb[0], hb[1], {k: RB.WORK[k] for k in kit.ARM[A_]}, hb[2], "handover") if hb and not relay else None
+                holder, wh = (B_, hb[0]) if hb else (A_, r[1])            # a failed handover leaves it in A's hand
+                if res is None and hb:                                     # the receiver turn is still pending; set an explicit face-up table target
+                    kit.obstacles([n])
+                    kit.note = f"{A_} hand away from the handover spot"     # A is still right at B's hand (its back-off was not played): move it home first
+                    pa_ = hb[2].get(A_) or []
+                    if pa_:
+                        q = kit.move(q, {A_: pa_}, {**kit.opened(A_), **kit.closed(B_, hb[0])}, None, 0.5)
+                    q, _ = kit.go(q, {k: RB.WORK[k] for k in kit.ARM[A_]}, {**kit.opened(A_), **kit.closed(B_, hb[0])})
+                    Tb_ = kit.true_T(n)
+                    held_b_ = inv(ik.ee_pose(B_, kit.q_now())) @ Tb_
+                    others_ = [kit.true_T(m)[:2, 3] for m in kit.PARTS if m != n and abs(kit.true_T(m)[0, 3]) < 1.5]
+                    import socket_support
+                    downs_ = socket_support.setdown_spots(T_rest_[:2,3],others_,A_)
+                    put_ = False
+                    for d_ in downs_:                                      # receiver can reach the shared middle even when it cannot reach the original pickup
+                        T_up_ = socket_support.face_up_pose(Tb_,d_,TABLE)
+                        if set_back(B_, n, hb[0], held_b_, T_up_):
+                            put_ = True
+                            break
+                    if put_ and free_of(A_):                                # also recover a nominally direct handover whose placement proved blocked
+                        ch_r = can_place(A_, n)
+                        r_r = pick(A_, n, to_slot=True, first=ch_r) if ch_r is not None else None
+                        res_r = place(A_, n, r_r[1], r_r[2]) if r_r is not None else None
+                        if res_r:
+                            in_bin.append(n)
+                            continue
+                        if r_r is not None and res_r is None:
+                            if not set_back(A_, n, r_r[1], r_r[2], T_up_):
+                                halted = True
+                                out.append(f"   {n}: relay set-back blocked; socket phase stopped with grip held")
+                                break
+                        out.append(f"   {n}: relay: {A_} hand could not put it in from the middle")
+                    if put_:
+                        tried.add(n)
+                        continue
+                if res:
+                    in_bin.append(n)
+                elif res is None and drop_free(holder, n, wh, inv(ik.ee_pose(holder, kit.q_now())) @ kit.true_T(n)):
+                    tried.add(n)
+                elif res is None:                                              # still held: never drop it on the way home; stop the socket phase here
+                    q, _ = kit.go(q, {k: RB.WORK[k] for k in HOME_KEYS},
+                                  {**kit.opened("right" if holder == "left" else "left"), **kit.closed(holder, wh)})
+                    out.append(f"   {n}: still in the {holder} hand, socket phase stopped")
+                    halted = True
+                    break
     if not halted:                                                     # one trip home at the end (none between sockets: each pick takes the other arm home)
         kit.note = "both home"
         q, _ = kit.go(q, {k: RB.WORK[k] for k in HOME_KEYS}, {**kit.opened("left"), **kit.opened("right")})
@@ -1722,8 +2290,8 @@ def run(bench, job):
             cv2.fillConvexPoly(m_, uv_, 1)
             crops.append(part_net.crop(img, m_ > 0))
             cen.append(uv_.mean(axis=0).astype(int))
-        bin_net = os.path.exists(os.path.join(os.path.dirname(os.path.abspath(__file__)), "models", "part_net_bin.pt"))
-        preds = kit.wait(sam_client.classify, crops, "bin" if bin_net else "part")   # the net trained on this view (bingen.py): shape and key / flat side
+        bin_net = False  # fa_multiview predicts mating +Z, not the legacy key-side +X.
+        preds = kit.wait(mv_client.from_poses, img, K_, T_, [(n, EST[n]) for n in bin_], "left")
         shp = list(shape_mod.SHAPES)
         cost = np.array([[-np.log(max(1e-6, pr_["probs"][part_net.CLASSES.index(f"{sh}_socket")])) for sh in shp] for pr_ in preds])
         rows, cols = linear_sum_assignment(cost)
@@ -1737,6 +2305,8 @@ def run(bench, job):
                 del EST[n]
         EST.update(EST_s)
         in_bin = [new_bin[n] for n in bin_]
+        mv_client.rename(ren)
+        rviz_live.write(mv_hud=mv_client.hud(HOLD))
         PLACED.clear()
         PLACED.update(in_bin)
         if bin_net:                                                    # keyed / d_flat sockets: the side of the key / flat read off the image, the socket's +x turned to it
@@ -1762,9 +2332,9 @@ def run(bench, job):
             vis = img.copy()
             for n, c_ in zip(in_bin, cen):
                 cv2.putText(vis, n.rsplit("_", 1)[0], (int(c_[0]) - 30, int(c_[1])), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (255, 40, 40), 2)
-            np.save("/tmp/rt758_dev/head.tmp.npy", vis)
-            os.replace("/tmp/rt758_dev/head.tmp.npy", "/tmp/rt758_dev/head.npy")
-            cv2.imwrite(f"/tmp/rt758_dev/looks/seed{seed}_{time.strftime('%H%M%S')}_left_bin.png", cv2.cvtColor(vis, cv2.COLOR_RGB2BGR))
+            np.save(f"{OUT}/head.tmp.npy", vis)
+            os.replace(f"{OUT}/head.tmp.npy", f"{OUT}/head.npy")
+            cv2.imwrite(f"{OUT}/looks/seed{seed}_{time.strftime('%H%M%S')}_left_bin.png", cv2.cvtColor(vis, cv2.COLOR_RGB2BGR))
         except Exception as e_:                                        # noqa: BLE001
             out.append(f"      (bin image not saved: {e_})")
 
@@ -1787,46 +2357,23 @@ def run(bench, job):
         ex_.shutdown(wait=False)
         rviz_live.cloud(depth, img, K_, T_)
         inst = [d for d in inst if d["kind"] == "peg"]
-        preds = kit.wait(sam_client.classify, [part_net.crop(img, d["mask"]) for d in inst])
+        preds = kit.wait(mv_client.from_masks, img, depth, K_, T_, inst, "right")
         dets_ = []
         for d, pr in zip(inst, preds):
+            if pr is None:
+                continue
             mk = cv2.erode(d["mask"].astype(np.uint8), np.ones((3, 3), np.uint8)) > 0
             pts = stereo6d.cloud(depth, K_, T_, mk)
             pts = pts[(pts[:, 2] > TABLE + 0.003) & (pts[:, 2] < TABLE + 0.12)]
             if len(pts) < 50:
                 continue
-            z_top = float(np.percentile(pts[:, 2], 97))
-            h = z_top - TABLE
-            top = pts[pts[:, 2] > z_top - 0.006]
-            (cx, cy), (w_, l_), ang = cv2.minAreaRect((top[:, :2] * 1000).astype(np.float32))
-            if cx / 1000 > 0.59 and abs(cy / 1000) < 0.20:             # in the bin: already put in
-                continue
-            if h > 0.040 and min(w_, l_) > 40:                         # the plate's back on top (72 x 54): pin down
-                rest_, zc, up_ = "down", TABLE + 0.051, False
-            elif h > 0.040 and max(w_, l_) > 45:                       # a long narrow top (the plate's edge, 72 or 54 x 21): on its side
-                rest_, zc, up_ = "side", TABLE, True
-            elif h > 0.040:                                            # a small top (the pin's end, ~27 mm): the plate lies on the table, pin up
-                plate = pts[(pts[:, 2] > TABLE + 0.012) & (pts[:, 2] < TABLE + 0.026)]
-                if len(plate) > 30:
-                    (cx, cy), (w_, l_), ang = cv2.minAreaRect((plate[:, :2] * 1000).astype(np.float32))
-                rest_, zc, up_ = "up", TABLE, True
-            else:
-                rest_, zc, up_ = "side", TABLE, True
-            a_ = np.radians(ang)
-            ex = np.array([np.cos(a_), np.sin(a_), 0.0]) if w_ >= l_ else np.array([-np.sin(a_), np.cos(a_), 0.0])
-            z = np.array([0, 0, 1.0 if up_ else -1.0])
-            T = np.eye(4)
-            T[:3, :3] = np.column_stack([ex, np.cross(z, ex), z])
-            T[:3, 3] = [cx / 1000, cy / 1000, zc]
-            if rest_ == "side":                                        # on its side: x along the plate's edge on top, the pin level, to the side its points reach out to
-                ey_ = np.cross([0, 0, 1.0], ex)
-                rel_ = (pts[:, :2] - np.array([cx, cy]) / 1000) @ ey_[:2]
-                far_p, far_n = int((rel_ > 0.018).sum()), int((rel_ < -0.018).sum())   # beyond half the plate's thickness (10.5 mm) from its mid-plane: only the pin
-                sgn_ = 1.0 if far_p >= far_n else -1.0
-                zp_ = ey_ * sgn_
-                T[:3, :3] = np.column_stack([ex, np.cross(zp_, ex), zp_])
-                T[:3, 3] = np.array([cx / 1000, cy / 1000, TABLE + h / 2]) - zp_ * 0.0105   # the plate's back face centre (the edge on top is mid-thickness)
-                PEG_SIDE_DIM[len(dets_)] = (max(w_, l_) / 1000, h)
+            T, rest_, side_dim = fit_peg(pts, TABLE, T_[:3,:3] @ np.asarray(pr["axis"]))
+            if rest_ == "side":
+                PEG_SIDE_DIM[len(dets_)] = side_dim
+            j_fp = int(np.argmax(pr["probs"][:5]))
+            if pr["probs"][j_fp] >= 0.85:
+                T = kit.wait(fp_bridge.refine, img, depth, K_, T_, mk,
+                             f"{shape_mod.SHAPES[j_fp]}_peg", T)
             dets_.append((T, rest_, pr["probs"]))
         side_dims = dict(PEG_SIDE_DIM)
         PEG_SIDE_DIM.clear()
@@ -1872,6 +2419,8 @@ def run(bench, job):
                        f"truth {m_}: origin {np.round(Tt[:3, 3], 3)} z {np.round(Tt[:3, 2], 2)} x {np.round(Tt[:3, 0], 2)})")
             rows_.append(f"{shp[j]} {dets_[i][1]} ({'right' if m_ == n else 'is ' + m_.rsplit('_', 1)[0]}, {np.linalg.norm(Tt[:2, 3] - dets_[i][0][:2, 3]) * 1000:.0f} mm, "
                          f"pin {'up' if Tt[2, 2] > 0.9 else 'down' if Tt[2, 2] < -0.9 else 'side'})")
+        mv_client.bind_estimates(EST, HOLD)
+        rviz_live.write(mv_hud=mv_client.hud(HOLD))
         out.append("   pegs seen by the right wrist [truth, log only]: " + "; ".join(rows_))
         return True
 
@@ -2010,31 +2559,38 @@ def run(bench, job):
                 out.append(f"   {n}: no mask on the held peg in the head view")
                 continue
             crop_ = part_net.crop(small_, m_peg)
-            pr = kit.wait(sam_client.classify, [crop_], "held")[0]    # the net trained on this view (showgen.py)
-            side_w = T_[:3, :3] @ np.asarray(pr["axis"], float)        # the held net's second output: where the key / flat side (peg +x) points
-            side_votes.append(float(side_w @ T_now[:3, 0]))
+            pr = kit.wait(mv_client.from_poses, left_, K_, T_, [(n, T_now)], "head")[0]
+            # No +X side vote: fa_multiview facing is the mating +Z axis.
             if view_ == 0:                                             # where the peg really sits in the hand: the plate (72 x 54 x 21) fitted to the head's stereo points
                 h_fit = fit_held(s_, n, left_, right_, K_, T_, m_peg, T_now)
                 held = held if h_fit is None else h_fit
                 box_ = {s_: (held @ T_PBOX, PEG_BOX)}
             pv = np.array([pr["probs"][part_net.CLASSES.index(f"{sh}_peg")] for sh in shape_mod.SHAPES])   # all five peg classes
             pv = pv / max(1e-9, pv.sum())
-            comb = pv if comb is None else comb * pv / max(1e-12, (comb * pv).sum())
-            best = shape_mod.SHAPES[int(np.argmax(comb))]
+            comb = pv  # already fused over novel views and exact inventory; do not count twice.
+            best, posterior = pr["shape"], pr["p"]
+            accepted_identity = posterior >= 0.8 and pr["total_views"] > 0 and best not in CONSUMED
+            rviz_live.write(mv_hud=mv_client.hud(HOLD))
             out.append(f"   {n}: view {view_ + 1}: " + ", ".join(f"{sh} {v:.2f}" for sh, v in sorted(zip(shape_mod.SHAPES, pv), key=lambda kv: -kv[1]))
                        + f"; together: {best} {comb.max():.2f} (truth, log only: {truth_.rsplit('_', 1)[0]})")
             try:
-                os.makedirs("/tmp/rt758_dev/showdata", exist_ok=True)
-                np.savez_compressed(f"/tmp/rt758_dev/showdata/s{seed}_{time.strftime('%H%M%S')}_{truth_}.npz", crop=crop_, label=truth_)
+                os.makedirs(f"{OUT}/showdata", exist_ok=True)
+                np.savez_compressed(f"{OUT}/showdata/s{seed}_{time.strftime('%H%M%S')}_{truth_}.npz", crop=crop_, label=truth_)
                 vis = cv2.resize(left_.copy(), (960, 720))
                 cv2.putText(vis, f"view {view_ + 1}: {best} {comb.max():.2f}", (20, 50), cv2.FONT_HERSHEY_SIMPLEX, 1.2, (255, 40, 40), 3)
-                np.save("/tmp/rt758_dev/head.tmp.npy", vis)
-                os.replace("/tmp/rt758_dev/head.tmp.npy", "/tmp/rt758_dev/head.npy")
-                cv2.imwrite(f"/tmp/rt758_dev/looks/seed{seed}_{time.strftime('%H%M%S')}_head_shown{view_ + 1}_{n}.png", cv2.cvtColor(vis, cv2.COLOR_RGB2BGR))
+                np.save(f"{OUT}/head.tmp.npy", vis)
+                os.replace(f"{OUT}/head.tmp.npy", f"{OUT}/head.npy")
+                cv2.imwrite(f"{OUT}/looks/seed{seed}_{time.strftime('%H%M%S')}_head_shown{view_ + 1}_{n}.png", cv2.cvtColor(vis, cv2.COLOR_RGB2BGR))
             except Exception as e_:                                    # noqa: BLE001
                 out.append(f"      (show image not saved: {e_})")
-            if comb.max() >= 0.8:
+            if accepted_identity:
                 break
+        if comb is not None and accepted_identity:
+            depth_fp = kit.wait(stereo_client.depth, left_, right_, K_, STEREO["head"])
+            E_seen = ik.ee_pose(s_, kit.q_now())
+            T_fp = kit.wait(fp_bridge.refine, left_, depth_fp, K_, T_, m_peg, f"{best}_peg", E_seen @ held)
+            held = inv(E_seen) @ T_fp
+            box_ = {s_: (held @ T_PBOX, PEG_BOX)}
         kit.note = f"pegs: {n} back to the lift pose"
         q, _ = kit.go(q, q_back, kit.closed(s_, width), box_)
         if comb is None:
@@ -2047,12 +2603,14 @@ def run(bench, job):
                 PEG_SIDE[n] = True
                 out.append(f"   {n}: {best} side read off the image ({'turned 180' if v_ < 0 else 'as estimated'}, vote {v_:+.2f})")
         HOLD[n] = (s_, held)
-        return (best if comb.max() >= 0.8 else None), float(comb.max())   # unsure: not put in
+        return (best if accepted_identity else None), float(posterior)   # unsure: not put in
 
     def pick_peg_back(n, sh_plan, check_insp=False, only=None):
         """A pin-down peg picked by its plate's back (deep back grasp), lifted. Its socket is not known before the look: the pick is planned against an
         empty bin socket this hand reaches, else against a spot in the middle of the table (only the pick and the lift are used). (side, plan) or None."""
         nonlocal q
+        head_consume(n)
+        head_touch(n)
         kit.note = f"pegs: pick {n} (pin down)"
         T_mid = np.eye(4)                                              # a stand-in target right where it lies (the carry is not used: whoever picks it reaches it)
         T_mid[:3, :3] = R.from_euler("z", np.arctan2(EST[n][1, 0], EST[n][0, 0])).as_matrix()
@@ -2116,6 +2674,7 @@ def run(bench, job):
             E_u[2, 3] += 0.08
             q, _ = kit.straight(q, s_, ik.ee_pose(s_, q), E_u, op, tmin=0.4)
             return None
+        grasp_audit('peg_preclose', s_, n)
         q = kit.drive(q, {**q, **cl}, 25)
         bench.advance(40)
         if not holding(s_, grasp.WIDTH["peg"]["y"]):                   # closed on nothing (the fingers shut past the plate): open, up, not this one
@@ -2130,6 +2689,7 @@ def run(bench, job):
         HOLD[n] = (s_, p_[1])
         q = kit.move(q, {s_: p_[0][1][1]}, cl, {s_: p_[3]}, 0.8)      # lifted
         kit.settle(q)
+        grasp_audit('peg_lift', s_, n)
         return (s_, p_, pre_) if check_insp else (s_, p_)
 
     def relay_insert(s_, n, sh, width, force_turn=None):
@@ -2201,6 +2761,10 @@ def run(bench, job):
     def soft_arm(side, on):
         """The arm's joint drives at the scene's own stiffness (on) or the stiffened one (off)."""
         k_ = kx.copy()
+        if on:
+            kit.precision_sides.add(side)
+        else:
+            kit.precision_sides.discard(side)
         if on:
             k_[[kit.names.index(j) for j in kit.ARM[side]]] = SOFT_KX
         bench.arm.set_gains(kps=(kp0 * k_)[None], kds=(kd0 * np.sqrt(k_))[None])
@@ -2381,6 +2945,8 @@ def run(bench, job):
         middle, clear of the fingers), carried to a free spot, held 2 cm over the table, tilted 40 deg about the fingers (pin going up), let go: it
         falls onto its plate's back. True if it was let go so (the next look tells how it lies)."""
         nonlocal q
+        head_consume(n)
+        head_touch(n)
         T0 = EST[n]
         L_, h_ = PEG_SIDE_DIM.get(n, (0.072, 0.054))
         width = 0.054 if h_ > 0.063 else 0.072 if h_ < 0.045 else (0.072 if L_ > 0.063 else 0.054)   # the edge on top is the plate side that does not stand up (the height is the surer read)
@@ -2481,6 +3047,8 @@ def run(bench, job):
         """A peg lying pin up taken from above by its plate (pads 28 mm up: the fingertips just clear the table, the pin stands between the fingers),
         on the 54 mm pair first (the taker then gets the 72 mm pair), lifted 12 cm. (width, held) or None."""
         nonlocal q
+        head_consume(n)
+        head_touch(n)
         T0 = EST[n]
         kit.obstacles([n])
         why_t = []
@@ -2523,6 +3091,7 @@ def run(bench, job):
                     continue
                 width = grasp.WIDTH["peg"][axis]
                 kit.arrive(q, [A])
+                grasp_audit('peg_preclose', A, n, Tg)
                 q = kit.drive(q, {**q, **kit.closed(A, width)}, 25)
                 bench.advance(30)
                 o_ax = "y" if axis == "x" else "x"
@@ -2548,6 +3117,7 @@ def run(bench, job):
                 T_box = np.eye(4)
                 T_box[2, 3] = 0.0255
                 q, _ = kit.straight(q, A, ik.ee_pose(A, q), E_l, kit.closed(A, width), {A: (held @ T_box, (0.072, 0.054, 0.051))}, tmin=0.5)
+                grasp_audit('peg_lift', A, n)
                 return width, held
         out.append(f"   {n}: the {A} hand has no grasp from above on it [{'; '.join(why_t[:4])}]")
         return None
@@ -2563,6 +3133,10 @@ def run(bench, job):
         done_ = []
         empty_ = lambda: [m.rsplit("_", 1)[0] for m in in_bin if m.rsplit("_", 1)[0] + "_peg" not in done_]   # noqa: E731
         for pass_ in range(2):                                         # a second go if sockets are still empty and the first one got somewhere (a neighbour moved away)
+            for update in head_checkpoint():
+                if update['name'].endswith('_peg'):
+                    z = update['T'][2,2]
+                    PEG_REST[update['name']] = 'up' if z>.9 else 'down' if z<-.9 else 'side'
             if pass_ == 1:
                 if not empty_():
                     break
@@ -2635,6 +3209,7 @@ def run(bench, job):
                         if m_ in EST:
                             EST[n], EST[m_] = EST[m_], EST[n]
                             PEG_REST[n], PEG_REST[m_] = PEG_REST.get(m_), PEG_REST.get(n)
+                        mv_client.rename({n: m_, m_: n})
                         HOLD[m_] = HOLD.pop(n)
                         if n in PEG_SIDE:
                             PEG_SIDE[m_] = PEG_SIDE.pop(n)
@@ -2659,6 +3234,7 @@ def run(bench, job):
                     ok_ = relay_insert(B, n, sh, w_b, ok_[1] if isinstance(ok_, tuple) else None)
                 if ok_ == "in":
                     done_.append(n)
+                    CONSUMED.add(n.rsplit("_", 1)[0])
             GRIP = grasp.WIDTH["peg"]["y"]                                 # the back grasp closes on the 54 mm pair
             kit.obstacles([])
             kit.note = "pegs: both hands home"
@@ -2691,6 +3267,7 @@ def run(bench, job):
                         if m_ in PEG_UNKNOWN:
                             PEG_UNKNOWN.discard(m_)
                             PEG_UNKNOWN.add(n)
+                    mv_client.rename({n: m_, m_: n})
                     HOLD[m_] = HOLD.pop(n)
                     if n in PEG_SIDE:
                         PEG_SIDE[m_] = PEG_SIDE.pop(n)
@@ -2701,6 +3278,7 @@ def run(bench, job):
                     ok_ = relay_insert(s_, n, seen_, GRIP, ok_[1] if isinstance(ok_, tuple) else None)
                 if ok_ == "in":
                     done_.append(n)
+                    CONSUMED.add(n.rsplit("_", 1)[0])
         bench.advance(120)
         seat = skills.SOCKET_DEPTH + skills.PLATE
         res_ = []
@@ -2714,12 +3292,12 @@ def run(bench, job):
         out.append(f"   PEG TRUTH (log only): {', '.join(res_)}; done {done_}; peg phase {time.time() - t_p:.0f} s wall")
 
     slots_all = [tuple(v) for v in skills.SLOTS.values()]
-    real = [m for m in kit.PARTS if m.endswith("_socket") and GT(m)[2, 2] > 0.95 and abs(GT(m)[0, 0]) > 0.97   # upright, long side along x (as the slot)
-            and min(np.hypot(GT(m)[0, 3] - sx, GT(m)[1, 3] - sy) for sx, sy in slots_all) < 0.015]
+    real = [m for m in kit.PARTS if m.endswith("_socket") and GT(m)[2, 2] > 0.95
+            and any(np.linalg.norm(GT(m)[:2,3]-sl)<.015 and bin_slots.aligned(GT(m),sl) for sl in slots_all)]
     st = []
     for k_, (sx, sy) in skills.SLOTS.items():
         m_, Tt, dd = match_gt(np.array([sx, sy]))
-        st.append(f"{k_}=" + ("EMPTY" if dd > 25 else f"{m_.rsplit('_', 1)[0]}({dd:.1f}mm,{'up' if Tt[2, 2] > 0.95 else 'DOWN!' if Tt[2, 2] < -0.9 else 'SIDE!'}{'' if abs(Tt[0, 0]) > 0.97 else ',TURNED 90!'})"))
+        st.append(f"{k_}=" + ("EMPTY" if dd > 25 else f"{m_.rsplit('_', 1)[0]}({dd:.1f}mm,{'up' if Tt[2, 2] > 0.95 else 'DOWN!' if Tt[2, 2] < -0.9 else 'SIDE!'}{'' if bin_slots.aligned(Tt,(sx,sy)) else ',WRONG YAW!'})"))
     out.append(f"   TRUTH (evaluation only, names ignored): {len(real)} sockets upright in a bin slot; slots: " + " ".join(st))
     out.append("   PEGS (truth, log only): " + ", ".join(f"{m.rsplit('_', 1)[0]} pin {'up' if GT(m)[2, 2] > 0.9 else 'DOWN' if GT(m)[2, 2] < -0.9 else 'side'} at {np.round(GT(m)[:2, 3], 3)}"
                                                 for m in kit.PARTS if m.endswith("_peg")))
@@ -2728,7 +3306,20 @@ def run(bench, job):
                f"blocked {len(kit.blocked)}, cuRobo {len(kit.cu_ms)} paths")
     kit.note = f"sockets in the bin: {len(in_bin)}"
     rviz_live.snapshot(bench, note=kit.note)
-    if int(job.get("pegs", 1)) and len(in_bin) >= GOAL and not halted:
+    ik.REMOTE_SOLVER = None       # acceleration is scoped to the socket phase
+    actuator_scope.close()       # preserve existing peg/calibration timing
+    kit.socket_phase = False      # peg caps change; limit-based timing remains enabled
+    if head_watch is not None:
+        head_watch.head_fs_iters = 32  # peg phase keeps the previous depth precision
+    if camera_budget is not None:
+        camera_budget.restore()  # wrist bin/peg scans use fresh images as before
+    if kit.head_gaze is not None:
+        measured=kit.q_now()
+        q.update({n:measured[n] for n in ('head_0','head_1')})
+        kit.head_gaze.close()
+        out.append('HEAD GAZE finished: '+json.dumps(kit.head_gaze.status))
+        kit.head_gaze=None
+    if int(job.get("pegs", 1)) and (len(in_bin) >= GOAL or side_only_finish) and not halted:
         peg_phase()
     out.append(f"TOTAL (sockets + pegs): robot time {(bench.ticks - t0) / 120:.1f} s, wall {time.time() - wall0:.0f} s")
     return "\n".join(out)

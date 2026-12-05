@@ -16,6 +16,7 @@ def run(bench, job):
     import motion_client
     import robot as RB
     import skills
+    import bin_slots
     for m in (curobo_client, grasp, ik, motion_client, skills):
         importlib.reload(m)
     curobo_client.start()
@@ -44,9 +45,9 @@ def run(bench, job):
     table, out = {}, []
     for side in ("left", "right"):
         other = "right" if side == "left" else "left"
-        slots = [skills.SLOTS[side + "2"], skills.SLOTS[side], skills.SLOTS[other]]   # own outer, own inner, and opposite inner (reachable cleanly)
+        slots = bin_slots.available(side=side)
         for slot in slots:
-            for yaw in (0.0, np.pi):
+            for yaw in bin_slots.yaws(slot):
                 for cl in ("x", "y"):
                     c = np.array([np.cos(yaw), np.sin(yaw), 0.0]) if cl == "x" else np.array([-np.sin(yaw), np.cos(yaw), 0.0])
                     pads = np.array([slot[0], slot[1], skills.BIN_FLOOR + RELEASE_UP + GRIP_PAD])

@@ -1,6 +1,6 @@
 kinematics:
   add_object_link: false
-  asset_root_path: /home/hyoseok/rt758-assembly/sim/robot/meshes
+  asset_root_path: /home/bksuh/Desktop/bksuh/repos/robot_control/rby1_course_astra/runtime/course/sim/robot/meshes
   base_link: base
   collision_link_names:
   - base
@@ -4066,6 +4066,6 @@ kinematics:
   tool_frames:
   - ee_left
   - ee_right
-  urdf_path: /home/hyoseok/rby1-sim-isaac/final/curobo/rby1_aligned.urdf
+  urdf_path: /home/bksuh/Desktop/bksuh/repos/robot_control/rby1_course_astra/final/curobo/rby1_aligned.urdf
   use_external_assets: false
   use_global_cumul: true
