@@ -294,11 +294,26 @@ class Kit:
         return profile.ARM_V, profile.ARM_A
 
     def _trajectory(self, q, segs, held=None, tmin=0., check=True, phase_breaks=(), normal_phases=()):
+        try:
+            return self._trajectory_(q, segs, held, tmin, check, phase_breaks, normal_phases)
+        except RuntimeError as e:                                      # the planner could not retime a spline within the caps: no path (callers fall back), not a crash
+            if 'Cannot retime' not in str(e):
+                raise
+            if hasattr(self, 'out'):
+                self.out.append(f'   (no trajectory: the planner could not retime the spline within the caps) [{self.note}]')
+            return None
+
+    def _trajectory_(self, q, segs, held=None, tmin=0., check=True, phase_breaks=(), normal_phases=()):
         v, a = self.motion_limits(held)
         if getattr(self,'limit_based_timing',False):
             tmin = 0.
         if getattr(self,'socket_phase',False):
             return self.plan('trajectory',q,segs,held,v,1/60,0.,check,a,phase_breaks,normal_phases,True)
+        if getattr(self,'peg_clock',False):
+            # Peg phase: the same smooth clocks as sockets (uniform vs arc length on the
+            # unchanged curve, shorter valid one). The uniform-only clock let one uneven
+            # IK step slow a whole 2 rad carry to ~100 s.
+            return self.plan('trajectory',q,segs,held,v,1/60,tmin,check,a,phase_breaks,normal_phases,True)
         if normal_phases:
             return self.plan('trajectory',q,segs,held,v,1/60,tmin,check,a,phase_breaks,normal_phases)
         if phase_breaks:
@@ -312,6 +327,46 @@ class Kit:
                 return self._play(q,samples,extra,normal_speed)
         return self._play(q,samples,extra,normal_speed)
 
+    def _peg_retime(self, q, prepared, v, a):
+        """The same path on minimum-jerk clocks over its cap-normalised arc length (peg phase), one clock per straight
+        piece: split where the direction turns (> ~20 deg) or only other joints move (a corner gets a stop, as in the
+        plan). The planner's uniform clock runs at constant speed with a velocity step at each end, which the
+        acceleration cap holds to ~0.2x of the velocity caps. None if that is not shorter."""
+        names = sorted(set().union(*(s_.keys() for s_ in prepared)))
+        P = np.array([[q.get(n, prepared[0].get(n, 0.0)) for n in names]] + [[s_.get(n, q.get(n, 0.0)) for n in names] for s_ in prepared])
+        vv, _ = profile.limits(names, v, a)
+        D = np.diff(P, axis=0) / vv
+        step = np.max(np.abs(D), axis=1)
+        moving = step > 1e-7
+        cut = [0]
+        prev = None
+        for i in range(len(D)):
+            if not moving[i]:
+                continue
+            u_ = D[i] / np.linalg.norm(D[i])
+            if prev is not None and float(u_ @ prev) < 0.94:
+                cut.append(i)
+            prev = u_
+        cut.append(len(D))
+        rows = []
+        for i0, i1 in zip(cut, cut[1:]):
+            seg = P[i0:i1 + 1]
+            L = np.concatenate([[0.0], np.cumsum(step[i0:i1])])
+            if L[-1] < 1e-7:
+                continue
+            T = profile.duration(seg, names, v, a)
+            N = max(1, int(np.ceil(T * 60)))
+            keep = np.r_[True, np.diff(L) > 1e-12]
+            Lk, Pk = L[keep], seg[keep]
+            u = profile.smooth(np.arange(1, N + 1) / N) * Lk[-1]
+            rows.append(np.column_stack([np.interp(u, Lk, Pk[:, j]) for j in range(len(names))]))
+        if not rows:
+            return None
+        R_ = np.vstack(rows)
+        if len(R_) >= 0.9 * len(prepared):
+            return None
+        return [dict(zip(names, r_)) for r_ in R_]
+
     def _play(self, q, samples, extra, normal_speed=False):
         if not samples:
             return q
@@ -322,6 +377,43 @@ class Kit:
             commands = {n: q.get(n, value)+u*(value-q.get(n, value)) if 'finger' in n else value for n, value in extra.items()}
             prepared.append({**sample, **commands})
         v, a = (profile.ARM_V,profile.ARM_A) if normal_speed else self.motion_limits()
+        if getattr(self,'peg_compress',False) and not getattr(self,'socket_phase',False) and len(prepared) > 30:
+            # Peg phase: a path whose busiest joint never gets past a fraction of its caps (some
+            # planner clocks give ~0.2x) is played on a uniformly compressed clock; limit_samples
+            # below still slows it wherever a velocity / acceleration cap would be exceeded.
+            names_c = sorted(n for n in set().union(*(s.keys() for s in prepared)) if '_arm_' in n or n.startswith('torso'))
+            if names_c:
+                P_c = np.array([[q.get(n, prepared[0].get(n, 0.0)) for n in names_c]] + [[s.get(n, q.get(n, 0.0)) for n in names_c] for s in prepared])
+                vv_c, aa_c = profile.limits(names_c, v, a)
+                r_v = float(np.max(np.abs(np.diff(P_c, axis=0)) * 60 / vv_c))
+                r_a0 = float(np.max(np.abs(np.diff(P_c, 2, axis=0)) * 3600 / aa_c)) if len(P_c) > 2 else 0.0
+                # The step from the present pose onto the path's first sample (a small offset between the
+                # commanded and the planned start) reads as an acceleration spike near the cap and blocked
+                # every compression; limit_samples below still eases that step.
+                P_p = P_c[1:]
+                r_a = float(np.max(np.abs(np.diff(P_p, 2, axis=0)) * 3600 / aa_c)) if len(P_p) > 2 else 0.0
+                s_c = max(r_v / 0.85, np.sqrt(r_a / 0.85), 1e-3)
+                self._last_sc = (round(r_v, 2), round(r_a, 2), round(r_a0, 2), len(prepared))
+                rt_ = self._peg_retime(q, prepared, v, a) if str(getattr(self, 'peg_retime', '1')) != '0' and not self.precision_sides else None
+                if rt_ is not None:
+                    try:                                               # kept only if it still plays shorter once the caps are enforced
+                        n_rt = len(profile.limit_samples(q, rt_, v=v, a=a))
+                        n_or = len(profile.limit_samples(q, prepared, v=v, a=a))
+                    except ValueError:
+                        n_rt, n_or = 1, 0
+                    self._last_sc = self._last_sc + (f'retimed {len(prepared)}->{len(rt_)}, limited {n_or}->{n_rt}',)
+                    if n_rt >= n_or:
+                        rt_ = None
+                if rt_ is not None:
+                    prepared = rt_
+                elif s_c < 0.75:
+                    n_new = max(2, int(np.ceil(len(prepared) * s_c)))
+                    names_all = sorted(set().union(*(s.keys() for s in prepared)))
+                    P_all = np.array([[s.get(n, q.get(n, 0.0)) for n in names_all] for s in prepared])
+                    t_old = np.linspace(0, 1, len(prepared))
+                    t_new = np.linspace(0, 1, n_new)
+                    P_new = np.column_stack([np.interp(t_new, t_old, P_all[:, j]) for j in range(len(names_all))])
+                    prepared = [dict(zip(names_all, row)) for row in P_new]
         samples = profile.limit_samples(q, prepared, v=v, a=a)
         play_start = time.perf_counter()
         tgt = dict(q)
@@ -341,6 +433,17 @@ class Kit:
                 self.rviz.write(progress=i // 3)
                 self.snapshot()
         self.rviz.write(paths={}, progress=0)
+        if not getattr(self,'socket_phase',False) and hasattr(self,'out') and (len(samples) > max(90, 1.3*len(prepared)) or len(samples) > 240):
+            # Diagnostic only: which joint forced a long or stretched peg-phase move.
+            names_ = sorted(set().union(*(s.keys() for s in prepared)))
+            P_ = np.array([[q.get(n, prepared[0].get(n, 0.0)) for n in names_]] + [[s.get(n, q.get(n, 0.0)) for n in names_] for s in prepared])
+            vv_, _ = profile.limits(names_, v, a)
+            ratio_ = np.max(np.abs(np.diff(P_, axis=0)) * 60 / vv_, axis=0)
+            top_ = [f'{names_[j]} {ratio_[j]:.1f}x (first step {abs(P_[1, j]-P_[0, j]):.3f})' for j in np.argsort(-ratio_)[:3]]
+            self.out.append(f'PEG PLAY [{self.note}]: caps {v:g}/{a:g}; planned {planned_seconds:.2f}s, played {len(samples)/60:.2f}s; fastest joints: {", ".join(top_)}; path {getattr(self, "_path_kind", "?")}; vel/acc ratio, samples {getattr(self, "_last_sc", None)}')
+            self._last_sc = None
+            self._path_kind = '?'
+
         if getattr(self,'socket_phase',False) and hasattr(self,'out'):
             self.out.append(f'SOCKET PLAY [{self.note}]: arm caps {v:g}/{a:g}; '
                             f'planned {planned_seconds:.3f}s, played {len(samples)/60:.3f}s, '
@@ -481,9 +584,25 @@ class Kit:
         columns = [i for i,n in enumerate(names_) if n in active]
         names_ = [names_[i] for i in columns]
         P = P[:,columns]
+        if getattr(self,'peg_clock',False) and not self.socket_phase and len(P) > 2:
+            # Peg phase: cuRobo's own timing runs at ~0.2x of the caps (a 6 s handover approach).
+            # Same path, one uniform time scale so the busiest joint meets the velocity / acceleration caps.
+            v_cap, a_cap = profile.limits(names_, *self.motion_limits())
+            vel = np.abs(np.diff(P, axis=0)) / float(dt_)
+            acc = np.abs(np.diff(P, 2, axis=0)) / float(dt_) ** 2
+            s = max(float(np.max(vel / (0.9 * v_cap))), float(np.sqrt(np.max(acc / (0.9 * a_cap)))) if len(acc) else 0.0, 1e-3)
+            if s < 1.0:
+                dt_ = float(dt_) * s
         t_src = np.arange(len(P)) * float(dt_)
         t_new = np.arange(0.0, t_src[-1] + 1e-9, 1.0 / 60)
-        cols = np.stack([np.interp(t_new, t_src, P[:, j]) for j in range(P.shape[1])], 1)
+        if getattr(self,'peg_clock',False) and not self.socket_phase and len(P) > 2:
+            # Linear interpolation between cuRobo's knots steps the velocity at every knot; the
+            # sampled acceleration check then stretched whole moves ~5x. A shape-preserving
+            # C1 interpolation of the same knots keeps the velocity continuous.
+            from scipy.interpolate import PchipInterpolator
+            cols = PchipInterpolator(t_src, P, axis=0)(t_new)
+        else:
+            cols = np.stack([np.interp(t_new, t_src, P[:, j]) for j in range(P.shape[1])], 1)
         return [{**q, **dict(zip(names_, row))} for row in cols] + [{**q, **dict(zip(names_, P[-1]))}]
 
     def go(self, q, goal, extra, held=None):
@@ -507,7 +626,10 @@ class Kit:
             q = self.play(q, self._trajectory(q, {"left": [q_out], "right": [q_out]}, None, 0.3, False), extra)
         direct = self._trajectory(q, {"left": [{**q, **goal}], "right": [{**q, **goal}]}, held)
         if direct is not None:                                         # a straight line in joint space is clear: the plainest motion, no detour
+            self._path_kind = 'direct'
             return self.play(q, direct, extra), True
+        self._path_kind = 'curobo'
+
         smp = self.traj(q, goal)
         if smp is None:
             v = self.wait(curobo_client.valid, [{**q, **goal}])

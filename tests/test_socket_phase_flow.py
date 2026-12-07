@@ -68,7 +68,8 @@ def run_flow(box, side, rests, on_place=None, fail_once=(), fail_always=(), fres
              free_of=lambda *a:[(0.,0.)],pick_both=pair,can_place=lambda *a:object(),
              pick=pick,place=place,head_consume=lambda *a:None,flip_drop=flip,
              HOME_KEYS=[],RB=SimpleNamespace(WORK={}),retries=retries,observed_at=observed_at,
-             SLIPPED=set(),look=look,LAST_TILT=[None])
+             SLIPPED=set(),look=look,LAST_TILT=[None],
+             job={'pegs':0},SCAN_P={})                              # socket scheduling alone: the peg-aware choice is off without pegs
     exec(compile(ast.fix_missing_locations(ast.Module(body=[fn],type_ignores=[])),'socketflow scheduling','exec'),env)
     result=env['flow']()
     if audit is not None:audit.update(events=events,look=look,retries=retries)

@@ -3,6 +3,7 @@ left slots by the left arm; when two are not in yet, a face-down socket is passe
 right slot. Picks open the fingers only a little wider than the block and check the way down against the neighbours. Pegs are not touched.
   python3 final/dev_job.py final/socketflow.py --bench --arg seed=1"""
 import importlib
+import collections
 importlib.invalidate_caches()
 import json
 import os
@@ -102,6 +103,37 @@ def _run(bench, job, resources):
                       (job_control.ACTIVE.folder/'finger_trace.jsonl' if job_control.ACTIVE else
                        pathlib.Path(OUT)/f'finger_trace_seed{seed}_{time.time_ns()}.jsonl'))
         kit.finger_trace = resources.enter_context(finger_trace.FingerTrace(kit,trace_path))
+    TICK_TAG = ['sockets']                                             # diagnostics: robot time (sim ticks) by the socketflow line that spent it
+    TICKS_BY = collections.Counter()
+    if str(job.get('tick_profile', '1')) != '0':
+        import sys as _sys
+        _adv_orig, _adv_owned = bench.advance, 'advance' in bench.__dict__
+
+        def _adv_prof(frames, *a_, **k_):
+            f_, kb_, sf_ = _sys._getframe(1), None, None
+            while f_ is not None:
+                fn_ = f_.f_code.co_filename
+                if kb_ is None and not fn_.endswith('socketflow.py') and f_.f_code.co_name not in ('advance', '_adv_prof'):
+                    kb_ = f"{pathlib.Path(fn_).stem}.{f_.f_code.co_name}"
+                if fn_.endswith('socketflow.py'):
+                    sf_ = f"{f_.f_code.co_name}:{f_.f_lineno}"
+                    break
+                f_ = f_.f_back
+            TICKS_BY[(TICK_TAG[0], sf_, kb_)] += frames
+            return _adv_orig(frames, *a_, **k_)
+        bench.advance = _adv_prof
+
+        def _adv_restore():
+            if _adv_owned:
+                bench.advance = _adv_orig
+            else:
+                bench.__dict__.pop('advance', None)
+        resources.callback(_adv_restore)
+
+    def tick_report(tag, top=22):
+        rows_ = sorted(((k_, v_) for k_, v_ in TICKS_BY.items() if k_[0] == tag), key=lambda kv: -kv[1])
+        tot_ = sum(v_ for _, v_ in rows_) / 120
+        out.append(f"TICK PROFILE [{tag}]: {tot_:.1f} s robot; " + "; ".join(f"{k_[1]} {k_[2]} {v_ / 120:.1f}" for k_, v_ in rows_[:top]))
     calibration_mv.reset()
     rviz_live.write(targets={}, stations={}, placement={})             # nothing left over from earlier benches in RViz
     PEGTEST = int(job.get("pegtest", 0))                               # peg tests: four sockets set straight into the bin slots (no socket phase)
@@ -259,13 +291,13 @@ def _run(bench, job, resources):
         qn_ = kit.q_now()
         return grasp.finger_center((qn_[fa_],qn_[fb_]))
 
-    def centre_socket(side, name, held, width):
-        """Keep existing references to held in sync: placement, handover, boxes."""
+    def centre_socket(side, name, held, width, mid=None):
+        """Keep existing references to held in sync: placement, handover, boxes. `mid`: the grip section's height in the part frame (pegs: plate middle)."""
         qm_ = kit.q_now()
         fingers_ = [qm_[n_] for n_ in RB.FINGERS[side]]
         if not grasp.gap_holds(fingers_,width):
             return held
-        corrected_ = grasp.recenter_held(held,fingers_,grasp.MID['socket'])
+        corrected_ = grasp.recenter_held(held,fingers_,grasp.MID['socket'] if mid is None else mid)
         delta_ = float(corrected_[0,3]-held[0,3])
         held[:] = corrected_
         if abs(delta_) > .0005:
@@ -293,6 +325,20 @@ def _run(bench, job, resources):
                 f.write(json.dumps(record, default=lambda x:np.asarray(x).tolist())+'\n')
         except Exception as exc:
             out.append(f'GRASP AUDIT error (diagnostics only): {exc!r}')
+
+    def peg_audit(event, n=None, side=None, **extra):
+        """Diagnostics only (never read back by the policy): every part's estimate and ground truth at a peg-phase step."""
+        if event in ('result_in', 'result_jam'):
+            out.append(f"   PEG IN {n} at {(bench.ticks - t0) / 120:.1f} s robot, {time.time() - wall0:.1f} s wall (sockets + pegs)")
+        try:
+            rec = {'event': event, 'name': n, 'side': side, 'wall': time.time(), 'ticks': bench.ticks,
+                   'est': {m: est_T(m) for m in kit.PARTS if m in EST or m in HOLD}, 'truth': rviz_live.truth(),
+                   'ee': ik.ee_pose(side, kit.q_now()) if side else None, 'held': HOLD[n][1] if n in HOLD else None,
+                   'fingers': {f: kit.q_now()[f] for f in RB.FINGERS[side]} if side else None, **extra}
+            with open(axis_path.with_name('peg_audit.jsonl'), 'a') as f:
+                f.write(json.dumps(rec, default=lambda x: np.asarray(x).tolist()) + '\n')
+        except Exception as exc:                                       # noqa: BLE001
+            out.append(f'PEG AUDIT error (diagnostics only): {exc!r}')
 
     def live_estimates():
         # Recompute held transforms and remove lost objects on EVERY snapshot.
@@ -324,6 +370,7 @@ def _run(bench, job, resources):
         kit.obstacles([])
         o_ = "right" if side == "left" else "left"
         goal_o = {k: RB.WORK[k] for k in kit.ARM[o_]}                  # the other hand home (out of the picture)
+        tries_ = [int(job.get("wrist_tries", 6))]                      # path attempts: each failed one costs ~1-2 s (hands lifted out of part margins first)
         for dh_ in (0.0, 0.06, -0.04, 0.12):
             for xs_ in ((0, -1.0, 0), (0, 1.0, 0)):
                 for roll_ in (0.0, 0.35, -0.35):
@@ -337,6 +384,10 @@ def _run(bench, job, resources):
                     if sol_ is None:
                         continue
                     for goal_o_ in (goal_o, {}):                       # the other hand home, else left where it is (its home may be blocked)
+                        if tries_[0] <= 0:
+                            out.append(f"      (no {cam} wrist pose over the sockets after {int(job.get('wrist_tries', 6))} path attempts)")
+                            return False
+                        tries_[0] -= 1
                         q2_, ok_ = kit.go(q, {**{k: sol_[k] for k in kit.ARM[side]}, **goal_o_}, {})
                         if ok_:
                             q = q2_
@@ -440,6 +491,13 @@ def _run(bench, job, resources):
             rviz_live.cloud(depth, left, K, T_cam)
             if cam == "head":                                              # free spots are chosen in the head's (wide) view: a wrist goes to look wherever they are
                 LAST_CAM[:] = [K, T_cam, left.shape[1], left.shape[0]]
+                if why == "scan" and str(job.get("dump_scan", "0")) == "1":   # diagnostics only: the scan picture and every peg's truth, for offline key-side tests
+                    try:
+                        pegs_ = [m for m in kit.PARTS if m.endswith("_peg")]
+                        np.savez_compressed(axis_path.with_name(f"view_scan_head_{bench.ticks}.npz"), rgb=left, K=K, T_cam=T_cam,
+                                            gt_names=np.array(pegs_), gt=np.array([GT(m) for m in pegs_]))
+                    except Exception as e_:                            # noqa: BLE001
+                        out.append(f"SCAN DUMP error: {e_!r}")
             import part_net
             depth_rejections=[]
             preds = kit.wait(mv_client.from_masks, left, depth, K, T_cam, inst, cam, depth_rejections)
@@ -554,6 +612,22 @@ def _run(bench, job, resources):
     kit.plan('set_obstacles',{},[])
     kit.wait(curobo_client.scene,{},[])
     bench.advance(30)
+    if str(job.get('warm_perception', '1')) != '0' and not PEGTEST:  # the first job after the simulator starts loads the stereo / FoundationPose / CNN models in its scan
+        try:                                                           # (~20 s); one throwaway pass of each here, before the clock starts (as cuRobo's start above)
+            tw_ = time.time()
+            l_w, r_w, _, K_w, T_w = stereo_view.capture(bench)
+            d_w = kit.wait(lambda: stereo_client.depth(l_w, r_w, K_w, STEREO['head'], iters=head_fs_iters))
+            kit.wait(stereo_client.depth, l_w, r_w, K_w, STEREO['head'])
+            kit.wait(sam_client.parts, l_w.reshape(480, 2, 640, 2, 3).mean(axis=(1, 3)).astype(np.uint8))
+            m_w = np.zeros(l_w.shape[:2], bool)
+            m_w[l_w.shape[0] // 2 - 30:l_w.shape[0] // 2 + 30, l_w.shape[1] // 2 - 30:l_w.shape[1] // 2 + 30] = True
+            T_pw = np.eye(4)
+            T_pw[:3, 3] = [0.45, 0.0, 0.78]
+            kit.wait(fp_bridge.refine, l_w, d_w, K_w, T_w, m_w, 'square_socket', T_pw, {})
+            kit.wait(mv_client.predict_poses, l_w, K_w, T_w, [('square_socket', T_pw)], 'head')
+            out.append(f'PERCEPTION WARM-UP before the clock: {time.time() - tw_:.1f} s wall')
+        except Exception as e_:                                        # noqa: BLE001
+            out.append(f'PERCEPTION WARM-UP failed (no effect on the run): {e_!r}')
     t0, wall0 = bench.ticks, time.time()
     q = kit.q_now()
     if job.get("calibration", "1") != "0":
@@ -572,6 +646,40 @@ def _run(bench, job, resources):
                         out.append(f"      ({s_h} hand could not go home after the scan)")
         else:
             look("scan", cam="left")  # use existing wrist scan only when head evidence is insufficient
+    SCAN_P = {}                                                        # socket name -> the scan CNN's probability of that name (face-down sockets: low, often wrong)
+    if not PEGTEST and str(job.get('scan_votes', 'all')) != 'fused':  # socket names again from one head frame (single-frame CNN): the fused tracks swap square / keyed / dual / round at times
+        try:
+            from scipy.optimize import linear_sum_assignment as lsa_
+            socks_s = [n for n in EST if n.endswith('_socket') and n not in HOLD]
+            if len(socks_s) >= 2:
+                shp_s = list(shape_mod.SHAPES)
+                img_s, _, _, K_s, T_s = stereo_view.capture(bench)
+                poses_s = [(n, EST[n]) for n in socks_s]
+                def cost_s(rows_):
+                    return np.array([[-np.log(max(1e-3, pr_["probs"][part_net_.CLASSES.index(f"{sh}_socket")])) for sh in shp_s] for pr_ in rows_])
+                c_f = cost_s(kit.wait(mv_client.from_poses, img_s, K_s, T_s, poses_s, "head"))
+                c_h = cost_s(kit.wait(mv_client.predict_poses, img_s, K_s, T_s, poses_s, "head"))
+                def right_s(c_):                                       # log only
+                    r_, k_ = lsa_(c_)
+                    return sum(1 for i, j in zip(r_, k_) if match_gt(EST[socks_s[i]][:2, 3])[0] == f"{shp_s[j]}_socket")
+                names_now = sum(1 for n in socks_s if match_gt(EST[n][:2, 3])[0] == n)
+                out.append(f"      (scan socket labels right (truth, log only): as scanned {names_now}/{len(socks_s)}, fused {right_s(c_f)}, head frame {right_s(c_h)}, both {right_s(c_f + c_h)})")
+                mode_s = str(job.get('scan_votes', 'all'))
+                c_use = c_h if mode_s == 'head' else c_f + c_h
+                r_s, k_s = lsa_(c_use)
+                ren_s = {socks_s[i]: f"{shp_s[j]}_socket" for i, j in zip(r_s, k_s)}
+                for i, j in zip(r_s, k_s):
+                    SCAN_P[f"{shp_s[j]}_socket"] = float(np.exp(-c_f[i, j]))
+                out.append("SCAN SOCKET P: " + ", ".join(f"{k_.rsplit('_', 1)[0]} {v_:.2f}" + ("" if match_gt(EST[[o for o in socks_s if ren_s[o] == k_][0]][:2, 3])[0] == k_ else " (WRONG, log only)") for k_, v_ in SCAN_P.items()))
+                if any(k_ != v_ for k_, v_ in ren_s.items()):
+                    EST_s = {ren_s[n]: EST[n] for n in socks_s}
+                    for n in socks_s:
+                        del EST[n]
+                    EST.update(EST_s)
+                    mv_client.rename(ren_s)
+                    out.append("SCAN SOCKET RENAME: " + ", ".join(f"{k_.rsplit('_', 1)[0]}->{v_.rsplit('_', 1)[0]}" for k_, v_ in ren_s.items() if k_ != v_))
+        except Exception as e_:                                        # noqa: BLE001
+            out.append(f"      (scan socket relabel failed: {e_!r})")
     if job.get("scan_only", "0") == "1":
         kit.note = "perception verification: no grasp executed"
         rviz_live.snapshot(bench, note=kit.note)
@@ -614,10 +722,38 @@ def _run(bench, job, resources):
 
     capacity_logs = set()
 
+    def slot_far(name, slot):
+        """True if `slot` is the outer slot on the far side from this socket's pin-down peg (its picking hand then reaches it only with the torso leaning)."""
+        try:
+            if not PEG_AWARE or not sure_name(name) or peg_rank0(name) != 0:
+                return False
+        except NameError:
+            return False
+        p_ = name[:-len('_socket')] + '_peg'
+        return p_ in EST and -np.sign(EST[p_][1, 3]) * slot[1] > 0.08
+
+    def slot_pen(name, slot, side=None):
+        """Seconds added to a slot on the far side from this socket's pin-down peg: the hand that picks that peg (its side) then
+        reaches the socket without the torso leaning (a leaning torso lags ~3 deg under the peg = ~50 mm at the hand)."""
+        try:
+            if not PEG_AWARE or not sure_name(name) or peg_rank0(name) != 0:
+                return 0.0
+        except NameError:
+            return 0.0
+        if any(m_.endswith('_socket') and m_ != name for m_ in HOLD):    # two sockets held: the pair's own slot split stands (this hand's own two slots only)
+            if str(job.get("slot_own_side", "1")) != "1" or side is None or (slot[1] > 0) != (side == "left"):
+                return 0.0
+        y_p = EST[name[:-len('_socket')] + '_peg'][1, 3]
+        return float(job.get("slot_peg_pen", 2.5)) if -np.sign(y_p) * slot[1] > 0.08 else 0.0   # only the far outer slot (the near inner one needs no lean)
+
     def free_of(sd, width=None):
         """Seven candidate centres; exclude occupied footprints and jaw clearance."""
         occupied = [EST[n] for n in PLACED if n in EST and n.endswith('_socket')]
         result = bin_slots.capacity_available(used,sd,width,occupied,target=GOAL)
+        if GOAL <= int(job.get('front_goal', 3)):                        # few sockets: the front row only while it has room (pegs reach the back row only with the torso leaning, which lags ~3 deg)
+            front_ = [xy for xy in result if bin_slots.name_of(xy) not in bin_slots.BACK]
+            if front_:
+                result = front_
         key = (tuple(used),width,tuple(result))
         if width is not None and key not in capacity_logs:
             capacity_logs.add(key)
@@ -1008,7 +1144,7 @@ def _run(bench, job, resources):
                     continue
                 per.append((bin_slots.travel_seconds(q_s,q_pl), slot, yaw, T_slot, E_pl, key, q_pl))
             cands.extend(per)
-        cands.sort(key=lambda c_:c_[0])                               # compare times across ALL slots, including torso limits
+        cands.sort(key=lambda c_:c_[0] + slot_pen(name, c_[1], side))       # compare times across ALL slots, including torso limits (+ the peg's side, below)
         out.append('SLOT RANK '+name+': '+', '.join(f'{bin_slots.name_of(c_[1])}/{np.degrees(c_[2]):.0f}={c_[0]:.2f}s' for c_ in cands))
         ranked_at = time.perf_counter()
         T_box = np.eye(4); T_box[2, 3] = .0195
@@ -1024,7 +1160,7 @@ def _run(bench, job, resources):
         for row in usable:
             c_ = cands[row['index']]
             prepared.append((row['seconds'],*c_[1:6],row['q'],row['up'],row['parking']))
-        prepared.sort(key=lambda c_:c_[0])
+        prepared.sort(key=lambda c_:c_[0] + slot_pen(name, c_[1], side))
         out.append(f'SLOT TARGETS {name}: rank {(ranked_at-selection_started)*1000:.1f} ms, '
                    f'endpoint check {(time.perf_counter()-ranked_at)*1000:.1f} ms; '
                    f'{len(usable)}/{len(endpoints)} postures feasible; invalid goals skipped before route search')
@@ -1279,6 +1415,14 @@ def _run(bench, job, resources):
                 return None
         best = None
         combos = bin_slots.paired_options(options,{s:got[s][1] for s in sides})
+        pen_ = float(job.get("pair_peg_pen", 1.0))                     # a socket in the outer slot away from its pin-down peg: up to this many seconds of travel traded for the other slot
+        if pen_ > 0 and combos:
+            far_ = lambda row_: sum(slot_far(got[s][0], tuple(row_[1][s]['slot'])) for s in sides)   # noqa: E731
+            if far_(combos[0]):
+                combos = sorted(combos, key=lambda row_: row_[0] + pen_ * far_(row_))
+                out.append(f"SLOT PAIR PEG SIDE: fastest pair puts a socket away from its peg; now "
+                           + ", ".join(f"{got[s][0].rsplit('_', 1)[0]}={bin_slots.name_of(tuple(combos[0][1][s]['slot']))}" for s in sides)
+                           + f" ({combos[0][0]:.2f} s, {far_(combos[0])} far)")
         occupied = [EST[n] for n in PLACED if n in EST and n.endswith('_socket')]
         capacity = [(row,bin_slots.completion_capacity(
             [*used,*(tuple(ch['slot']) for ch in row[1].values())],occupied)) for row in combos]
@@ -1475,6 +1619,8 @@ def _run(bench, job, resources):
             return None
         if kind == 'socket':
             centre_socket(A,name,held_a,width_a)
+        else:
+            settle_arm(A, q)                                           # the giver's wrist where it was sent before B aims at the peg (a trailing wrist turned it away: B closed on nothing)
         previous_q = q
         measured = kit.q_now()
         if kind == 'socket':
@@ -1530,6 +1676,8 @@ def _run(bench, job, resources):
         held_b = inv(ik.ee_pose(B, kit.q_now())) @ est_T(name)
         if kind == 'socket':
             centre_socket(B,name,held_b,w_b)
+        elif str(job.get("peg_centre", "1")) != "0":                  # the peg's plate between B's pads: its place along the closing axis read off the fingers
+            centre_socket(B,name,held_b,w_b,grasp.MID['peg'])
         q = kit.drive(q, {**q, **kit.opened(A)}, 10)
         E_aw = ik.ee_pose(A, q)
         E_aw[1, 3] += sy * 0.15
@@ -1898,6 +2046,49 @@ def _run(bench, job, resources):
     flips = 0
     defer_relays = True
     relay_pending = set()
+    PEG_AWARE = bool(int(job.get('pegs', 1))) and str(job.get('peg_aware', '1')) != '0' and GOAL < len(socks)
+
+    def peg_rank0(n):                                                  # how the socket's peg lies: 0 pin down (straight in), 1 pin up (handover), 2 side (tip)
+        p_ = n[:-len('_socket')] + '_peg'
+        if p_ not in EST:
+            return 1
+        return {'down': 0, 'up': 1}.get(rest_of(kit.true_T(p_)), 2)
+
+    def sure_name(n):
+        return SCAN_P.get(n, 1.0) >= float(job.get('scan_sure', 0.85))
+
+    def peg_rank(n):                                                   # a socket whose name the scan is unsure of may be any of the unsure names: their mean
+        if sure_name(n) or n in in_bin:
+            return float(peg_rank0(n))
+        uns_ = [m for m in socks if m not in in_bin and not sure_name(m)] or [n]
+        return float(np.mean([peg_rank0(m) for m in uns_]))
+
+    SOCK_COST = {'up': 7.0, 'down': 13.0, 'side': 22.0, 'standing': 22.0}   # robot seconds to put a socket in by how it lies (pick+place / handover / tip+rescan)
+    PEG_COST = (15.0, 28.0, 60.0)                                      # and its peg: pin down / pin up (handover) / side (tip)
+
+    def peg_cost(n):
+        if sure_name(n) or n in in_bin:
+            return PEG_COST[peg_rank0(n)]
+        uns_ = [m for m in socks if m not in in_bin and not sure_name(m)] or [n]
+        return float(np.mean([PEG_COST[peg_rank0(m)] for m in uns_]))
+
+    def pair_cost(n):
+        r_ = rest_of(kit.true_T(n)) if n in EST else 'unseen'
+        return SOCK_COST.get(r_, 30.0) + peg_cost(n)
+
+    def allowed(n):                                                    # only the sockets whose socket + peg take the least time (the best two, ties within the slack)
+        if not PEG_AWARE:
+            return True
+        avail_ = [m for m in socks if m not in in_bin and m not in tried and m not in retries.blocked]
+        if n not in avail_:
+            return True
+        want_ = max(1, min(GOAL - len(in_bin), 2))
+        costs_ = sorted(pair_cost(m) for m in avail_)
+        return pair_cost(n) <= costs_[min(want_, len(costs_)) - 1] + float(job.get('sock_slack', 4.0))
+
+    if PEG_AWARE:
+        socks.sort(key=pair_cost)
+        out.append("PEG-AWARE SOCKETS: " + ", ".join(f"{n.rsplit('_', 1)[0]} (socket {rest_of(kit.true_T(n)) if n in EST else 'unseen'}, peg {('pin down', 'pin up', 'side/unseen')[peg_rank0(n)]}{'' if sure_name(n) else ', name unsure'}: {pair_cost(n):.0f} s)" for n in socks))
 
     def refresh_sockets():
         updates=head_checkpoint()
@@ -1947,10 +2138,10 @@ def _run(bench, job, resources):
             refresh_sockets()
             if halted or socket_phase_done():
                 break
-            if pass_ > 1 and not any(rest.get(n) in ('up','down') and n not in in_bin and n not in tried and n not in relay_pending and n not in retries.blocked for n in socks):
+            if pass_ > 1 and not any(rest.get(n) in ('up','down') and n not in in_bin and n not in tried and n not in relay_pending and n not in retries.blocked and allowed(n) for n in socks):
                 # A neighbour knocked flat can be handled directly on the next
                 # pass. Do not terminate after trying to tip a different socket.
-                todo = [n for n in socks if n not in in_bin and n not in tried and n not in retries.blocked and n in EST and rest_of(kit.true_T(n)) in ("side", "standing")]
+                todo = [n for n in socks if n not in in_bin and n not in tried and n not in retries.blocked and n in EST and rest_of(kit.true_T(n)) in ("side", "standing") and allowed(n)]
                 if halted or len(in_bin) >= GOAL:
                     break
                 turned = False
@@ -1961,7 +2152,7 @@ def _run(bench, job, resources):
                         break
                 if not turned:                                             # nothing could be turned over: the table is as it was, the same tries would fail again
                     refresh_sockets()
-                    if any(rest.get(n) in ('up','down') and n not in in_bin and n not in tried and n not in relay_pending and n not in retries.blocked for n in socks):
+                    if any(rest.get(n) in ('up','down') and n not in in_bin and n not in tried and n not in relay_pending and n not in retries.blocked and allowed(n) for n in socks):
                         continue
                     if relay_pending:
                         defer_relays = False
@@ -1980,13 +2171,28 @@ def _run(bench, job, resources):
             while not halted and GOAL-len(in_bin) >= 2 and not socket_phase_done() and free_of("left") and free_of("right"):  # never pick past the requested bin count
                 refresh_sockets()
                 ups_ = [n for n in socks if rest[n]=='up']
-                left_ = [n_ for n_ in ups_ if n_ not in in_bin and n_ not in tried and n_ not in retries.blocked]
+                left_ = [n_ for n_ in ups_ if n_ not in in_bin and n_ not in tried and n_ not in retries.blocked and allowed(n_)]
                 if len(left_) < 2:
                     break
                 got = None
                 rests_ = {n_: kit.true_T(n_) for n_ in left_}
-                for nl in sorted(left_, key=lambda n_: -kit.true_T(n_)[1, 3]):   # the left hand from the left side of the table
-                    for nr in sorted([n_ for n_ in left_ if n_ != nl], key=lambda n_: kit.true_T(n_)[1, 3]):
+                pairs_ = [(nl, nr) for nl in sorted(left_, key=lambda n_: -kit.true_T(n_)[1, 3])   # the left hand from the left side of the table
+                          for nr in sorted([n_ for n_ in left_ if n_ != nl], key=lambda n_: kit.true_T(n_)[1, 3])]
+                if str(job.get("pair_peg_hand", "0")) != "0":         # decided before the pick: each socket in the hand on its pin-down peg's side (it then lands
+                    def wrong_(n_, hand_):                             # in that side's slots, where that peg's hand reaches it without the torso leaning)
+                        try:
+                            if not PEG_AWARE or not sure_name(n_) or peg_rank0(n_) != 0:
+                                return 0
+                        except NameError:
+                            return 0
+                        p_ = n_[:-len('_socket')] + '_peg'
+                        return int(p_ in EST and (EST[p_][1, 3] > 0) != (hand_ == "left"))
+                    first_ = pairs_[0] if pairs_ else None
+                    pairs_.sort(key=lambda pr_: wrong_(pr_[0], "left") + wrong_(pr_[1], "right"))
+                    if pairs_ and pairs_[0] != first_:
+                        out.append(f"PAIR BY PEG SIDE: left hand {pairs_[0][0].rsplit('_', 1)[0]}, right hand {pairs_[0][1].rsplit('_', 1)[0]} (each socket on its peg's side)")
+                for nl, nr in pairs_:
+                    if True:
                         head_consume(nl,nr)
                         refresh_sockets()
                         if rest[nl]!='up' or rest[nr]!='up' or {nl,nr}&retries.blocked:
@@ -1995,8 +2201,6 @@ def _run(bench, job, resources):
                         got = pick_both(nl, nr)
                         if got is not None:
                             break
-                    if got is not None:
-                        break
                 if got is None:
                     break
                 tried |= {v[0] for v in got.values()}
@@ -2022,7 +2226,7 @@ def _run(bench, job, resources):
                 refresh_sockets()
                 if socket_phase_done():
                     break
-                if rest[n] != 'up' or n in in_bin or n in tried or n in retries.blocked or halted:
+                if rest[n] != 'up' or n in in_bin or n in tried or n in retries.blocked or halted or not allowed(n):
                     continue
                 if len(in_bin) >= GOAL:
                     break
@@ -2099,7 +2303,7 @@ def _run(bench, job, resources):
                 refresh_sockets()
                 if socket_phase_done():
                     break
-                if rest[n] != 'down' or n in in_bin or n in tried or n in retries.blocked:
+                if rest[n] != 'down' or n in in_bin or n in tried or n in retries.blocked or not allowed(n):
                     continue
                 if len(in_bin) >= GOAL or halted:
                     break
@@ -2201,14 +2405,22 @@ def _run(bench, job, resources):
                     out.append(f"   {n}: still in the {holder} hand, socket phase stopped")
                     halted = True
                     break
-    if not halted:                                                     # one trip home at the end (none between sockets: each pick takes the other arm home)
+    BIN_DIRECT = (bool(int(job.get("pegs", 1))) and bool(in_bin) and str(job.get("bin_views", "3")) != "1"
+                  and str(job.get("bin_direct", "1")) != "0")         # pegs next: the hands go from the last slot straight to their places over the bin (no trip home, no head shot)
+    if not halted and not BIN_DIRECT:                                  # one trip home at the end (none between sockets: each pick takes the other arm home)
         kit.note = "both home"
         q, _ = kit.go(q, {k: RB.WORK[k] for k in HOME_KEYS}, {**kit.opened("left"), **kit.opened("right")})
     # ---- pegs: which socket sits in which slot (left wrist over the bin, part_net per top face), the pegs measured by the right wrist (rest, plate pose,
     #      shape), then pin-down pegs straight onto the socket of their shape (back grasp, carry, pin-first descent; keyed / d_flat: the other turn if short)
     from scipy.optimize import linear_sum_assignment
     PEG_REST = {}
+    BINCAP = {}
+    CAM_BIAS = {}                                                      # camera -> xy offset of its measurements against the fused bin poses (bin look)                                                        # the bin look's extra frames (head, right wrist): image, K, camera pose
     PEG_UNKNOWN = set()                                                # pegs whose shape is not known yet (pin down: only the plate's back shows)
+    PEG_PRIOR = {}                                                     # fused multi-view CNN probabilities per peg name (SHAPES order), before it is picked
+    PEG_DEADLINE = [None]                                              # wall time the peg budget ends (None: no budget)
+    BAD_SOCKET = set()                                                 # bin socket labels a sure peg of that shape could not enter at all (the label is likely wrong)
+    SHAPE_EASE = {"square": 0, "round": 0.5, "dual": 1, "keyed": 1, "d_flat": 2}   # first-try insertion ease seen in the runs (d_flat jams ~6-8 mm in)
     PEG_SIDE_DIM = {}                                                  # pegs on their side: (the edge on top's length, the height) [m]
     TIP_AT = {}                                                        # where each tipped peg was let go
     TIPPED = set()                                                     # pegs this hand just tipped over (known: their name follows them to where they fell)
@@ -2225,61 +2437,219 @@ def _run(bench, job, resources):
         left_, right_, _, K_, T_ = stereo_view.capture(bench, cam=cam)
         return left_, right_, K_, T_
 
+    def dump_view(tag, img_d, depth_d, K_d, T_d, kind):
+        """Diagnostics only: a view's colour, depth, camera and the parts' estimates and truth, for offline matching tests."""
+        if str(job.get("dump_views", "0")) == "0":
+            return
+        try:
+            names_ = [m for m in kit.PARTS if m.endswith("_" + kind)]
+            np.savez_compressed(axis_path.with_name(f"view_{tag}_{bench.ticks}.npz"), rgb=img_d, depth=np.asarray(depth_d, np.float32), K=K_d, T_cam=T_d,
+                                est_names=np.array([m for m in names_ if m in EST]), est=np.array([EST[m] for m in names_ if m in EST]),
+                                gt_names=np.array(names_), gt=np.array([GT(m) for m in names_]))
+        except Exception as e_:                                        # noqa: BLE001
+            out.append(f"VIEW DUMP error (diagnostics only): {e_!r}")
+
     def bin_identify():
         nonlocal q, in_bin
         import part_net
         bin_ = list(in_bin)
-        if not wrist_over("left", [EST[n][:2, 3] for n in bin_]):
-            return
-        kit.note = "pegs: which socket is where (left wrist over the bin)"
-        img, img_r, K_, T_ = snap_wrist("left")
-        f_d = None
+        BINCAP.clear()
+
+        def aim_head(P_b):                                             # the head turned / pitched so P_b is in the middle of its picture
+            nonlocal q
+            import kin
+            K0 = np.array([[400.0, 0, 320], [0, 400.0, 240], [0, 0, 1]])
+            h_ = {"head_0": q["head_0"], "head_1": q["head_1"]}
+            for _ in range(2):
+                for j_, c_, rng_ in (("head_0", 0, np.arange(-0.6, 0.61, 0.01)), ("head_1", 1, np.arange(-0.3, 1.31, 0.01))):
+                    h_[j_] = float(min(rng_, key=lambda v_: np.nan_to_num(abs(kin.project(K0, kin.camera_pose("head", {**q, **h_, j_: v_}), [P_b])[0][c_] - K0[c_, 2]), nan=1e9)))
+            q = kit.drive(q, {**q, **h_}, 20)
+
+        def two_wrists_over_bin():                                     # both wrist cameras over the bin at once, from either side, tilted to its middle (one move)
+            nonlocal q
+            from rig import MOUNTS
+            P_ = np.array([EST[n][:2, 3] for n in bin_])
+            c_ = (P_.min(axis=0) + P_.max(axis=0)) / 2
+            tgt_ = np.array([c_[0], c_[1], skills.BIN_FLOOR + 0.039])
+            kit.obstacles([])
+            tries_ = int(job.get("bin_two_tries", 4))
+            for h_ in (0.34, 0.40, 0.28):
+                for off_ in (0.15, 0.11, 0.19):
+                    for dx_ in (-0.04, 0.0):
+                        sols_ = {}
+                        for side_, sg_ in (("left", 1.0), ("right", -1.0)):
+                            Pc_ = np.array([c_[0] + dx_, c_[1] + sg_ * off_, tgt_[2] + h_])
+                            zc = tgt_ - Pc_
+                            zc /= np.linalg.norm(zc)
+                            for xs_ in (-1.0, 1.0):
+                                for roll_ in (0.0, 0.35, -0.35):
+                                    v_ = np.array([np.sin(roll_), np.cos(roll_) * xs_, 0.0])
+                                    xc = v_ - (v_ @ zc) * zc
+                                    xc /= np.linalg.norm(xc)
+                                    Tc = np.eye(4)
+                                    Tc[:3, :3] = np.column_stack([xc, np.cross(zc, xc), zc])
+                                    Tc[:3, 3] = Pc_
+                                    sol_ = ik.solve(side_, Tc @ inv(MOUNTS[side_]), {**q, **{k: RB.WORK[k] for k in kit.ARM[side_]}}, iters=150)
+                                    if sol_ is not None:
+                                        sols_[side_] = sol_
+                                        break
+                                if side_ in sols_:
+                                    break
+                        if len(sols_) < 2:
+                            continue
+                        if tries_ <= 0:
+                            return False
+                        tries_ -= 1
+                        q2_, ok_ = kit.go(q, {**{k: sols_["left"][k] for k in kit.ARM["left"]}, **{k: sols_["right"][k] for k in kit.ARM["right"]},
+                                              **{k: RB.WORK[k] for k in TORSO_KEYS}}, {**kit.opened("left"), **kit.opened("right")})
+                        if ok_:
+                            q = q2_
+                            return True
+            return False
+
+        def measure_tops(cam_, img_m, depth_m, K_m, T_c):              # each socket's top face in one view: {socket: measured pose}
+            res_ = {}
+            for n in bin_:
+                T_n = EST[n]
+                P_ = (T_n @ np.array([[sx * 0.042, sy * 0.033, 0.039, 1.0] for sx, sy in ((-1, -1), (1, -1), (1, 1), (-1, 1))]).T).T[:, :3]
+                pc_ = (inv(T_c) @ np.c_[P_, np.ones(4)].T).T[:, :3]
+                if np.any(pc_[:, 2] <= 0.05):
+                    continue
+                uv_ = np.c_[K_m[0, 0] * pc_[:, 0] / pc_[:, 2] + K_m[0, 2], K_m[1, 1] * pc_[:, 1] / pc_[:, 2] + K_m[1, 2]].astype(np.int32)
+                m_ = np.zeros(img_m.shape[:2], np.uint8)
+                cv2.fillConvexPoly(m_, uv_, 1)
+                m_ = cv2.dilate(m_, np.ones((21, 21), np.uint8)) > 0   # a margin round the estimate: the real top may sit a few mm aside
+                pts = stereo6d.cloud(depth_m, K_m, T_c, m_)
+                z_top = skills.BIN_FLOOR + 0.039
+                top = pts[np.abs(pts[:, 2] - z_top) < 0.004]
+                if len(top) < 200:
+                    out.append(f"      ({n}: {len(top)} top points in the bin [{cam_}]: not measured in this view)")
+                    continue
+                T_m, w_, l_ = T_n.copy(), 0.0, 0.0
+                for wide_ in (0.0, 0.03):                              # not one clean top in its own rect: once more in a wider one (a socket ~3 cm off its slot)
+                    if wide_ and 80 <= max(w_, l_) <= 89 and 62 <= min(w_, l_) <= 71:
+                        break
+                    T_m = T_n.copy()
+                    for it_ in range(4):                               # this top only: its points within the current estimate's top face (+6 mm), measured again
+                        rel_ = (top - T_m[:3, 3]) @ T_m[:3, :3]
+                        near = top[(np.abs(rel_[:, 0]) < 0.048 + wide_) & (np.abs(rel_[:, 1]) < 0.039 + wide_)]
+                        if len(near) < 200:
+                            break
+                        (cx_, cy_), (w_, l_), ang_ = cv2.minAreaRect((near[:, :2] * 1000).astype(np.float32))
+                        a_ = np.radians(ang_)
+                        ex_m = np.array([np.cos(a_), np.sin(a_), 0.0]) if w_ >= l_ else np.array([-np.sin(a_), np.cos(a_), 0.0])   # along the 84 mm side
+                        if ex_m @ T_n[:3, 0] < 0:                      # the box alone is the same either way round: keep the side it was placed with
+                            ex_m = -ex_m
+                        T_m = np.eye(4)
+                        T_m[:3, :3] = np.column_stack([ex_m, np.cross([0, 0, 1.0], ex_m), [0, 0, 1.0]])
+                        T_m[:3, 3] = [cx_ / 1000, cy_ / 1000, skills.BIN_FLOOR]
+                if not (80 <= max(w_, l_) <= 89 and 62 <= min(w_, l_) <= 71):
+                    out.append(f"      ({n}: top measured {max(w_, l_):.0f} x {min(w_, l_):.0f} mm [{cam_}]: not a clean top, not used from this view)")
+                    continue
+                res_[n] = T_m
+            return res_
+
+        def common_removed(meas_):                                     # one shift shared by every socket is the camera's own pose error (calibration residual), not the sockets moving
+            d_ = np.array([meas_[n][:2, 3] - EST[n][:2, 3] for n in meas_])
+            b_ = d_.mean(axis=0) if len(d_) >= 3 else np.zeros(2)
+            spread_ = float(np.max(np.linalg.norm(d_ - b_, axis=1))) if len(d_) else 0.0
+            use_ = len(d_) >= 3 and np.linalg.norm(b_) > 0.0015 and spread_ < 0.003 and str(job.get("bin_common", "1")) != "0"
+            res_ = {}
+            for n, T_m_ in meas_.items():
+                T_m_ = T_m_.copy()
+                if use_:
+                    T_m_[:2, 3] -= b_
+                res_[n] = T_m_
+            return res_, b_, spread_, use_
+
+        def err_gt(T_):                                                # log only
+            m_t = match_gt(T_[:2, 3])
+            return np.linalg.norm(T_[:2, 3] - GT(m_t[0])[:2, 3]) * 1000
+
+        multi_ = str(job.get("bin_views", "3")) != "1"
+        caps_ = {}
         from concurrent.futures import ThreadPoolExecutor
-        ex_ = ThreadPoolExecutor(1)
-        f_d = ex_.submit(stereo_client.depth, img, img_r, K_, STEREO["left"])
-        q, _ = kit.go(q, {k: RB.WORK[k] for k in kit.ARM["left"]}, {})
-        depth = kit.wait(f_d.result)
+        ex_ = ThreadPoolExecutor(3)
+        futs_ = {}
+        if multi_ and str(job.get("bin_head_view", "0")) == "1":     # the head first, while the arms are home (over the bin they would hide it); it saw 1-2 tops mostly: off
+            try:
+                aim_head(np.mean([EST[n][:3, 3] for n in bin_], axis=0) + [0, 0, 0.04])
+                l_h, r_h, _, K_h, T_h = stereo_view.capture(bench)
+                caps_["head"] = (l_h, r_h, K_h, T_h)
+                futs_["head"] = ex_.submit(stereo_client.depth, l_h, r_h, K_h, STEREO["head"])
+            except Exception as e_:                                    # noqa: BLE001
+                out.append(f"      (bin head view failed: {e_!r})")
+        if multi_:
+            kit.note = "pegs: which socket is where (both wrists over the bin)"
+            multi_ = two_wrists_over_bin()
+            if not multi_:
+                out.append("      (no pose for both wrists over the bin: the left wrist alone)")
+        if not multi_:
+            if not wrist_over("left", [EST[n][:2, 3] for n in bin_]):
+                ex_.shutdown(wait=False)
+                return
+        kit.note = "pegs: which socket is where (left wrist over the bin)" if not multi_ else kit.note
+        for cam_ in (("left", "right") if multi_ else ("left",)):
+            caps_[cam_] = snap_wrist(cam_)
+            futs_[cam_] = ex_.submit(stereo_client.depth, caps_[cam_][0], caps_[cam_][1], caps_[cam_][2], STEREO[cam_])
+        img, img_r, K_, T_ = caps_["left"]
+        q, _ = kit.go(q, {k: RB.WORK[k] for k in kit.ARM["left"]}, {})   # the right one goes on to look at the pegs from there
+        depths_ = {c_: kit.wait(f_.result) for c_, f_ in futs_.items()}
         ex_.shutdown(wait=False)
+        depth = depths_["left"]
         rviz_live.cloud(depth, img, K_, T_)
-        for n in bin_:                                                 # each socket's top face measured: centre and yaw (the placement put it there to a few mm)
-            T_n = EST[n]
-            P_ = (T_n @ np.array([[sx * 0.042, sy * 0.033, 0.039, 1.0] for sx, sy in ((-1, -1), (1, -1), (1, 1), (-1, 1))]).T).T[:, :3]
-            pc_ = (inv(T_) @ np.c_[P_, np.ones(4)].T).T[:, :3]
-            uv_ = np.c_[K_[0, 0] * pc_[:, 0] / pc_[:, 2] + K_[0, 2], K_[1, 1] * pc_[:, 1] / pc_[:, 2] + K_[1, 2]].astype(np.int32)
-            m_ = np.zeros(img.shape[:2], np.uint8)
-            cv2.fillConvexPoly(m_, uv_, 1)
-            m_ = cv2.dilate(m_, np.ones((21, 21), np.uint8)) > 0       # a margin round the estimate: the real top may sit a few mm aside
-            pts = stereo6d.cloud(depth, K_, T_, m_)
-            z_top = skills.BIN_FLOOR + 0.039
-            top = pts[np.abs(pts[:, 2] - z_top) < 0.004]
-            if len(top) < 200:
-                out.append(f"      ({n}: {len(top)} top points in the bin: the placed pose kept)")
+        for c_, d_ in depths_.items():
+            dump_view(f"bin_{c_}", caps_[c_][0], d_, caps_[c_][2], caps_[c_][3], "socket")
+        if "head" in caps_:
+            BINCAP["head"] = (caps_["head"][0], caps_["head"][2], caps_["head"][3])
+        if "right" in caps_:
+            BINCAP["right"] = (caps_["right"][0], caps_["right"][2], caps_["right"][3])
+        W_ = {"left": 1.0, "right": 1.0, "head": float(job.get("bin_head_weight", 0.5))}
+        per_ = {}
+        raws_ = {}
+        for cam_ in depths_:
+            raw_ = measure_tops(cam_, caps_[cam_][0], depths_[cam_], caps_[cam_][2], caps_[cam_][3])
+            if not raw_:
                 continue
-            T_m, w_, l_ = T_n.copy(), 0.0, 0.0
-            for wide_ in (0.0, 0.03):                                  # not one clean top in its own rect: once more in a wider one (a socket ~3 cm off its slot)
-              if wide_ and 80 <= max(w_, l_) <= 89 and 62 <= min(w_, l_) <= 71:
-                  break
-              T_m = T_n.copy()
-              for it_ in range(4):                                         # this top only: its points within the current estimate's top face (+6 mm), measured again (a socket 2 cm off its slot: followed in steps)
-                  rel_ = (top - T_m[:3, 3]) @ T_m[:3, :3]
-                  near = top[(np.abs(rel_[:, 0]) < 0.048 + wide_) & (np.abs(rel_[:, 1]) < 0.039 + wide_)]
-                  if len(near) < 200:
-                      break
-                  (cx_, cy_), (w_, l_), ang_ = cv2.minAreaRect((near[:, :2] * 1000).astype(np.float32))
-                  a_ = np.radians(ang_)
-                  ex_m = np.array([np.cos(a_), np.sin(a_), 0.0]) if w_ >= l_ else np.array([-np.sin(a_), np.cos(a_), 0.0])   # along the 84 mm side
-                  if ex_m @ T_n[:3, 0] < 0:                              # the box alone is the same either way round: keep the side it was placed with
-                      ex_m = -ex_m
-                  T_m = np.eye(4)
-                  T_m[:3, :3] = np.column_stack([ex_m, np.cross([0, 0, 1.0], ex_m), [0, 0, 1.0]])
-                  T_m[:3, 3] = [cx_ / 1000, cy_ / 1000, skills.BIN_FLOOR]
-            if not (80 <= max(w_, l_) <= 89 and 62 <= min(w_, l_) <= 71):   # not one clean top: keep the placed pose
-                out.append(f"      ({n}: top measured {max(w_, l_):.0f} x {min(w_, l_):.0f} mm: not a clean top, the placed pose kept)")
+            raws_[cam_] = raw_
+            cor_, b_, spread_, use_ = common_removed(raw_)
+            per_[cam_] = cor_
+            out.append(f"   bin look [{cam_}]: {len(raw_)} tops, common shift {np.round(b_ * 1000, 1)} mm (spread {spread_ * 1000:.1f}) {'removed' if use_ else 'kept'}; "
+                       f"truth (log only): raw " + ", ".join(f"{n.rsplit('_', 1)[0]} {err_gt(T_m_):.1f}" for n, T_m_ in raw_.items())
+                       + " / after " + ", ".join(f"{err_gt(T_m_):.1f}" for T_m_ in cor_.values()) + " mm")
+        fused_ = {}
+        for n in bin_:
+            got_ = [(c_, W_[c_], per_[c_][n]) for c_ in per_ if n in per_[c_]]
+            gate_, agree_ = float(job.get("bin_gate_mm", 4.0)) / 1000, float(job.get("bin_agree_mm", 2.5)) / 1000
+            keep_ = [(c_, w_, T_m_) for c_, w_, T_m_ in got_                # a view far from where the socket was placed counts only if another view agrees with it
+                     if np.linalg.norm(T_m_[:2, 3] - EST[n][:2, 3]) <= gate_
+                     or any(o_ != c_ and np.linalg.norm(T_m_[:2, 3] - T_o[:2, 3]) <= agree_ for o_, _, T_o in got_)]
+            if len(keep_) < len(got_):
+                out.append(f"      ({n}: bin view(s) {[c_ for c_, _, _ in got_ if all(c_ != k_[0] for k_ in keep_)]} dropped: > {gate_ * 1000:.0f} mm from the placed pose, no other view agreeing)")
+            got_ = [(w_, T_m_) for _, w_, T_m_ in keep_]
+            if not got_:
                 continue
-            m_t = match_gt(T_m[:2, 3])
-            out.append(f"      ({n}: top measured {max(w_, l_):.0f} x {min(w_, l_):.0f} mm, moved {np.linalg.norm(T_m[:2, 3] - T_n[:2, 3]) * 1000:.1f} mm; "
-                       f"truth (log only): {m_t[2]:.1f} mm off, was {np.linalg.norm(GT(m_t[0])[:2, 3] - T_n[:2, 3]) * 1000:.1f})")
-            EST[n] = T_m
+            w_sum = sum(w_ for w_, _ in got_)
+            T_f = np.eye(4)
+            T_f[:3, 3] = sum(w_ * T_m_[:3, 3] for w_, T_m_ in got_) / w_sum
+            ex_f = sum(w_ * T_m_[:3, 0] for w_, T_m_ in got_)
+            ex_f[2] = 0.0
+            ex_f /= np.linalg.norm(ex_f)
+            T_f[:3, :3] = np.column_stack([ex_f, np.cross([0, 0, 1.0], ex_f), [0, 0, 1.0]])
+            fused_[n] = T_f
+        for cam_, raw_ in raws_.items():                               # each camera's own offset against the fused poses (the peg look uses the right wrist again)
+            d_c = [raw_[n][:2, 3] - fused_[n][:2, 3] for n in raw_ if n in fused_]
+            if len(d_c) >= 2:
+                CAM_BIAS[cam_] = np.mean(d_c, axis=0)
+        if CAM_BIAS:
+            out.append("   bin look camera offsets vs the fused poses: " + ", ".join(f"{c_} {np.round(v_ * 1000, 1)} mm" for c_, v_ in CAM_BIAS.items()))
+        if fused_:
+            before_ = {n: err_gt(EST[n]) for n in fused_}
+            EST.update(fused_)
+            err_ = [err_gt(EST[n]) for n in fused_]
+            out.append(f"   bin look: {len(per_)} view(s) {sorted(per_)}; truth (log only): before mean {np.mean(list(before_.values())):.1f} mm, "
+                       f"fused mean {np.mean(err_):.1f} mm, max {np.max(err_):.1f} mm")
+        peg_audit('bin_look')
         crops, cen = [], []
         for n in bin_:
             T_n = EST[n]
@@ -2294,6 +2664,38 @@ def _run(bench, job, resources):
         preds = kit.wait(mv_client.from_poses, img, K_, T_, [(n, EST[n]) for n in bin_], "left")
         shp = list(shape_mod.SHAPES)
         cost = np.array([[-np.log(max(1e-6, pr_["probs"][part_net.CLASSES.index(f"{sh}_socket")])) for sh in shp] for pr_ in preds])
+        if str(job.get("bin_head", "1")) != "0":                       # a second view (the head, from the front): one wrist picture mixes up square / keyed / dual now and then
+            try:
+                import kin
+                P_b = np.mean([EST[n][:3, 3] for n in bin_], axis=0) + [0, 0, 0.04]
+                K0 = np.array([[400.0, 0, 320], [0, 400.0, 240], [0, 0, 1]])
+                h_ = {"head_0": q["head_0"], "head_1": q["head_1"]}
+                for _ in range(2):
+                    for j_, c_, rng_ in (("head_0", 0, np.arange(-0.6, 0.61, 0.01)), ("head_1", 1, np.arange(-0.3, 1.31, 0.01))):
+                        h_[j_] = float(min(rng_, key=lambda v_: np.nan_to_num(abs(kin.project(K0, kin.camera_pose("head", {**q, **h_, j_: v_}), [P_b])[0][c_] - K0[c_, 2]), nan=1e9)))
+                if "head" in BINCAP:                                   # taken already with the arms home (multi-view bin look)
+                    left_h, K_h, T_h = BINCAP["head"]
+                elif "right" in BINCAP and str(job.get("bin_label_head", "0")) != "1":   # both wrist frames: their labels were right every time; no head turn
+                    left_h = None
+                else:
+                    q = kit.drive(q, {**q, **h_}, 20)
+                    left_h, _, _, K_h, T_h = stereo_view.capture(bench)
+                poses_b = [(n, EST[n]) for n in bin_]
+                def cost_of(rows_):
+                    return np.array([[-np.log(max(1e-3, pr_["probs"][part_net.CLASSES.index(f"{sh}_socket")])) for sh in shp] for pr_ in rows_])
+                cost_w1 = cost_of(kit.wait(mv_client.predict_poses, img, K_, T_, poses_b, "left"))      # single frames: the fused tracks carry the
+                cost_h1 = cost_of(kit.wait(mv_client.predict_poses, left_h, K_h, T_h, poses_b, "head")) if left_h is not None else np.zeros_like(cost)  # socket phase's labels (wrong at times)
+                cost_r1 = cost_of(kit.wait(mv_client.predict_poses, BINCAP["right"][0], BINCAP["right"][1], BINCAP["right"][2], poses_b, "right")) if "right" in BINCAP else np.zeros_like(cost_h1)
+                def right_of(c_):                                      # log only
+                    r_, k_ = linear_sum_assignment(c_)
+                    return sum(1 for i, j in zip(r_, k_) if match_gt(EST[bin_[i]][:2, 3])[0] == f"{shp[j]}_socket")
+                out.append(f"      (bin labels right (truth, log only): fused {right_of(cost)}/{len(bin_)}, wrist frame {right_of(cost_w1)}, head frame {right_of(cost_h1)}, "
+                           f"both frames {right_of(cost_w1 + cost_h1)}, all three {right_of(cost + cost_w1 + cost_h1)}"
+                           + (f", right wrist {right_of(cost_r1)}, three frames {right_of(cost_w1 + cost_h1 + cost_r1)}" if "right" in BINCAP else "") + ")")
+                mode_ = str(job.get("bin_votes", "frames"))
+                cost = cost_w1 + cost_h1 + cost_r1 if mode_ == "frames" else cost + cost_w1 + cost_h1 + cost_r1 if mode_ == "all" else cost
+            except Exception as e_:                                    # noqa: BLE001
+                out.append(f"      (bin head view failed: {e_!r}; the wrist alone)")
         rows, cols = linear_sum_assignment(cost)
         new_bin = {bin_[i]: f"{shp[j]}_socket" for i, j in zip(rows, cols)}
         rest_names = [f"{sh}_socket" for sh in shp if f"{sh}_socket" not in new_bin.values()]
@@ -2322,6 +2724,38 @@ def _run(bench, job, resources):
                     T_tr = GT(match_gt(EST[n][:2, 3])[0])
                     out.append(f"      ({n}: its {n.rsplit('_', 1)[0]} side read off the image ({'turned 180' if v_ < 0 else 'as placed'}, vote {v_:+.2f}); "
                                f"truth (log only): {'right' if T_tr[:3, 0] @ EST[n][:3, 0] > 0 else 'WRONG'})")
+        if str(job.get("bin_outline", "0")) != "0" and caps_:         # each socket's own opening outline matched to the image edges of every bin view: its key side and its hole centre
+            try:
+                import hole_match
+                importlib.reload(hole_match)
+                maps_o = hole_match.edge_maps([(c_[0], c_[2], c_[3]) for c_ in caps_.values()])
+                thr_ = float(job.get("outline_score", 5.0)) * len(caps_) / 3.0   # summed over the views: ~0.6-1.8 px a view for a good fit
+                for n in in_bin:
+                    sh_o = n.rsplit("_", 1)[0]
+                    r_o = hole_match.match(None, EST[n], shapes=(sh_o,), maps=maps_o)
+                    sc0, sc1 = r_o["by"][(sh_o, 0.0)][0], r_o["by"][(sh_o, np.pi)][0]
+                    asym_o = sh_o in ("keyed", "d_flat", "dual")
+                    fl_ = np.pi if (asym_o and sc1 < sc0) else 0.0
+                    sc_, dx_, dy_, rot_ = r_o["by"][(sh_o, fl_)]
+                    T_old = EST[n].copy()
+                    M_ = np.eye(4)
+                    a_ = fl_ + (rot_ if sc_ < thr_ else 0.0)
+                    M_[:2, :2] = [[np.cos(a_), -np.sin(a_)], [np.sin(a_), np.cos(a_)]]
+                    if sc_ < thr_:
+                        M_[:2, 3] = [dx_, dy_]
+                    T_new = T_old @ M_
+                    if str(job.get("bin_outline", "log")) == "1":         # applied (else logged only: with the peg's own side unknown in the hand it does not pick the turn)
+                        EST[n] = T_new
+                        if asym_o and abs(sc1 - sc0) > float(job.get("outline_margin", 0.3)):
+                            SOCK_SIDE[n] = True
+                    T_tr = GT(match_gt(T_new[:2, 3])[0])
+                    out.append(f"      ({n}: opening outline fit {sc_:.2f} px ({len(caps_)} views; half turn {sc1:.2f} vs {sc0:.2f}): "
+                               f"{'turned 180, ' if fl_ else ''}{'moved ' + str(np.round(np.array([dx_, dy_]) * 1000, 1)) + ' mm' if sc_ < thr_ else 'centre kept (fit too loose)'}"
+                               f"{', key side known' if SOCK_SIDE.get(n) else ''}; truth (log only): centre {np.linalg.norm(T_old[:2, 3] - T_tr[:2, 3]) * 1000:.1f} -> "
+                               f"{np.linalg.norm(T_new[:2, 3] - T_tr[:2, 3]) * 1000:.1f} mm"
+                               + (f", side {'right' if T_tr[:3, 0] @ T_old[:3, 0] > 0 else 'WRONG'} -> {'right' if T_tr[:3, 0] @ T_new[:3, 0] > 0 else 'WRONG'}" if asym_o else "") + ")")
+            except Exception as e_:                                    # noqa: BLE001
+                out.append(f"      (opening outline fit failed: {e_!r})")
         right_ = sum(1 for n in in_bin if match_gt(EST[n][:2, 3])[0] == n)
         for n in in_bin:                                               # log only: each bin estimate against the real socket nearest it
             m_b, T_b, d_b = match_gt(EST[n][:2, 3])
@@ -2356,6 +2790,7 @@ def _run(bench, job, resources):
         depth, inst = kit.wait(lambda: (f_d.result(), f_m.result()))
         ex_.shutdown(wait=False)
         rviz_live.cloud(depth, img, K_, T_)
+        dump_view("pegs_right", img, depth, K_, T_, "peg")
         inst = [d for d in inst if d["kind"] == "peg"]
         preds = kit.wait(mv_client.from_masks, img, depth, K_, T_, inst, "right")
         dets_ = []
@@ -2374,6 +2809,14 @@ def _run(bench, job, resources):
             if pr["probs"][j_fp] >= 0.85:
                 T = kit.wait(fp_bridge.refine, img, depth, K_, T_, mk,
                              f"{shape_mod.SHAPES[j_fp]}_peg", T)
+            if "right" in CAM_BIAS:                                    # the right wrist's offset seen in the bin look
+                T_b = T.copy()
+                T_b[:2, 3] -= CAM_BIAS["right"]
+                g_ = min((GT(m) for m in kit.PARTS if m.endswith("_peg")), key=lambda G_: np.linalg.norm(G_[:2, 3] - T[:2, 3]))
+                out.append(f"      (peg look: right wrist offset {np.round(CAM_BIAS['right'] * 1000, 1)} mm {'removed' if str(job.get('peg_cam_bias', '0')) == '1' else 'not removed'}; "
+                           f"truth (log only): {np.linalg.norm(T[:2, 3] - g_[:2, 3]) * 1000:.1f} -> {np.linalg.norm(T_b[:2, 3] - g_[:2, 3]) * 1000:.1f} mm)")
+                if str(job.get("peg_cam_bias", "0")) == "1":
+                    T = T_b
             dets_.append((T, rest_, pr["probs"]))
         side_dims = dict(PEG_SIDE_DIM)
         PEG_SIDE_DIM.clear()
@@ -2399,10 +2842,13 @@ def _run(bench, job, resources):
         TIPPED.clear()
         PEG_UNKNOWN.clear()
         left_names = [f"{sh}_peg" for sh in shp if f"{sh}_peg" not in used_]
-        for i in range(len(dets_)):                                    # pin down (or no head name): a placeholder name, the shape read from below later
-            if names_d[i] is None and left_names:
-                names_d[i] = left_names.pop(0)
-                PEG_UNKNOWN.add(names_d[i])
+        free_ = [i for i in range(len(dets_)) if names_d[i] is None]
+        if free_ and left_names:                                       # pin down (or no head name): named by the fused multi-view CNN (one of each); still read from below before it goes in
+            cost_ = np.array([[-np.log(max(1e-6, float(dets_[i][2][shp.index(m.rsplit("_", 1)[0])]))) for m in left_names] for i in free_])
+            for r_, c_ in zip(*linear_sum_assignment(cost_)):
+                names_d[free_[r_]] = left_names[c_]
+                PEG_UNKNOWN.add(left_names[c_])
+        PEG_PRIOR.clear()
         for n in [n for n in EST if n.endswith("_peg")]:
             del EST[n]
         rows_ = []
@@ -2411,6 +2857,7 @@ def _run(bench, job, resources):
                 continue
             j = shp.index(n.rsplit("_", 1)[0])
             EST[n], PEG_REST[n] = dets_[i][0], dets_[i][1]
+            PEG_PRIOR[n] = np.asarray(dets_[i][2][:5], float)
             if i in side_dims:
                 PEG_SIDE_DIM[n] = side_dims[i]
             m_ = min((m for m in kit.PARTS if m.endswith("_peg")), key=lambda m: np.linalg.norm(GT(m)[:2, 3] - dets_[i][0][:2, 3]))
@@ -2418,10 +2865,12 @@ def _run(bench, job, resources):
             out.append(f"      (peg {n}: est origin {np.round(dets_[i][0][:3, 3], 3)} z {np.round(dets_[i][0][:3, 2], 2)} x {np.round(dets_[i][0][:3, 0], 2)}; "
                        f"truth {m_}: origin {np.round(Tt[:3, 3], 3)} z {np.round(Tt[:3, 2], 2)} x {np.round(Tt[:3, 0], 2)})")
             rows_.append(f"{shp[j]} {dets_[i][1]} ({'right' if m_ == n else 'is ' + m_.rsplit('_', 1)[0]}, {np.linalg.norm(Tt[:2, 3] - dets_[i][0][:2, 3]) * 1000:.0f} mm, "
-                         f"pin {'up' if Tt[2, 2] > 0.9 else 'down' if Tt[2, 2] < -0.9 else 'side'})")
+                         f"pin {'up' if Tt[2, 2] > 0.9 else 'down' if Tt[2, 2] < -0.9 else 'side'}, CNN {float(PEG_PRIOR[n][j]):.2f})")
         mv_client.bind_estimates(EST, HOLD)
         rviz_live.write(mv_hud=mv_client.hud(HOLD))
         out.append("   pegs seen by the right wrist [truth, log only]: " + "; ".join(rows_))
+        peg_audit('peg_look', rest={m: PEG_REST.get(m) for m in EST if m.endswith('_peg')},
+                  prior={m: PEG_PRIOR.get(m) for m in EST if m.endswith('_peg')})
         return True
 
     PEG_BOX = (0.072, 0.054, 0.051)
@@ -2472,11 +2921,12 @@ def _run(bench, job, resources):
     PEG_SIDE = {}                                                      # pegs whose key / flat side was read off the image (the turn is known)
     SOCK_SIDE = {}                                                     # bin sockets whose key / flat side was read off the image
 
-    def fit_held(s_, n, left_, right_, K_, T_, m_half, T_now):
+    def fit_held(s_, n, left_, right_, K_, T_, m_half, T_now, depth=None):
         """The held peg's place in the hand from the head's stereo: the plate's points (in the estimated peg frame, below the pin) fitted with the
         plate box (72 x 54 x 21 mm) by a shift; the held transform corrected by it (it slips along the fingers). None if too few points."""
         from scipy.optimize import least_squares
-        depth = kit.wait(stereo_client.depth, left_, right_, K_, STEREO["head"])
+        if depth is None:
+            depth = kit.wait(stereo_client.depth, left_, right_, K_, STEREO["head"])
         m_full = cv2.resize(m_half.astype(np.uint8), (left_.shape[1], left_.shape[0]), interpolation=cv2.INTER_NEAREST) > 0
         pts = stereo6d.cloud(depth, K_, T_, cv2.erode(m_full.astype(np.uint8), np.ones((5, 5), np.uint8)) > 0)
         loc = (inv(T_now) @ np.c_[pts, np.ones(len(pts))].T).T[:, :3]
@@ -2503,6 +2953,11 @@ def _run(bench, job, resources):
         Toff = np.eye(4)
         Toff[:3, :3] = R.from_euler("z", off[3]).as_matrix()
         Toff[:3, 3] = off[:3]
+        if abs(off[2]) > float(job.get("peg_hover_max_z_mm", 12.0)) / 1000:   # a depth shift that large is a bad fit (other points taken for the plate): not used at all
+            out.append(f"      ({n}: plate fit shifted {off[2] * 1000:.1f} mm along the pin: not a plausible slip, the hold kept)")
+            return None
+        if str(job.get("peg_hover_xy_only", "1")) != "0":             # the fit's shift along the pin (depth) is its noisiest part (~3-5 mm): xy and turn only
+            Toff[2, 3] = 0.0
         held_new = HOLD[n][1] @ Toff
         T_tr = GT(min((m for m in kit.PARTS if m.endswith("_peg")), key=lambda m: np.linalg.norm(GT(m)[:3, 3] - T_now[:3, 3])))
         h_tr = inv(ik.ee_pose(s_, kit.q_now())) @ T_tr                # log only
@@ -2605,7 +3060,23 @@ def _run(bench, job, resources):
         HOLD[n] = (s_, held)
         return (best if accepted_identity else None), float(posterior)   # unsure: not put in
 
-    def pick_peg_back(n, sh_plan, check_insp=False, only=None):
+    def peg_pick_plan(s_t, q_t, T0):
+        """The planner's back-grasp pick; if it needs the wrist roll near its limit (> ~2.2 rad: the hand then meets the forearm and the roll stops
+        ~1.2 rad short, the fingers come down across the plate), the half-turned grasp too (the plate's back is symmetric), the held transform
+        turned back. The one with the smaller roll."""
+        p1 = kit.plan("peg_pick", s_t, q_t, T0)
+        j6_ = f"{s_t}_arm_6"
+        lim_ = float(job.get("peg_wrist_lim", 2.2))
+        if not p1 or abs(p1[0][0].get(j6_, 0.0)) <= lim_ or str(job.get("peg_pick_flip", "1")) == "0":
+            return p1
+        Rz_ = np.diag([-1.0, -1.0, 1.0, 1.0])
+        p2 = kit.plan("peg_pick", s_t, q_t, T0 @ Rz_)
+        if p2 and abs(p2[0][0].get(j6_, 0.0)) < abs(p1[0][0].get(j6_, 0.0)):
+            out.append(f"      (pick: wrist roll {p1[0][0][j6_]:+.2f} rad near its limit: the half-turned back grasp ({p2[0][0][j6_]:+.2f} rad))")
+            return (p2[0], p2[1] @ Rz_, p2[2], p2[3])
+        return p1
+
+    def pick_peg_back(n, sh_plan, check_insp=False, only=None, require_socket=False, all_turns=True):
         """A pin-down peg picked by its plate's back (deep back grasp), lifted. Its socket is not known before the look: the pick is planned against an
         empty bin socket this hand reaches, else against a spot in the middle of the table (only the pick and the lift are used). (side, plan) or None."""
         nonlocal q
@@ -2618,6 +3089,49 @@ def _run(bench, job, resources):
         targets_ = [(sh_e, EST[f"{sh_e}_socket"]) for sh_e in [sh_plan] + [m.rsplit("_", 1)[0] for m in in_bin if m.rsplit("_", 1)[0] != sh_plan]] + [(sh_plan, T_mid)]
         ph = None
         q_aj = {**q, **ajar("left", grasp.WIDTH["peg"]["y"], 0.010), **ajar("right", grasp.WIDTH["peg"]["y"], 0.010)}   # planned with the fingers just open (neighbours close by)
+        if require_socket and not only:                                # its socket known (CNN sure): only a hand that picks it AND reaches its socket in every turn it may need
+            Ts_r = EST[f"{sh_plan}_socket"]
+            turns_r = kit.plan("turns_of", sh_plan, False)
+            need_all_ = all_turns and sh_plan in ("keyed", "d_flat", "dual")   # its side is not read: the first turn may be the wrong one, the other must be reachable too
+            kit.obstacles([n])
+            cand_ = []
+            for s_t in (("right", "left") if EST[n][1, 3] < 0 else ("left", "right")):
+                p_t = None
+                for tight_ in (False, True):
+                    kit.plan("set_tight", tight_)
+                    p_t = peg_pick_plan(s_t, q_aj, EST[n])
+                    kit.plan("set_tight", False)
+                    if p_t:
+                        break
+                if not p_t:
+                    continue
+                seeds_ = ({**q, **p_t[0][1][1][-1]}, {**q, **{k: RB.WORK[k] for k in kit.ARM[s_t]}})
+                o_t = "right" if s_t == "left" else "left"
+                q_h = {**q, **{k: RB.WORK[k] for k in HOME_KEYS}}
+
+                def reach_(t_):                                        # 2: this arm alone at the present torso; 1: only with the whole body (torso lean); 0: not
+                    E_t = motion_over(Ts_r, 0.045, t_) @ inv(p_t[1])
+                    if any(ik.solve(s_t, E_t, sd_, iters=150) is not None for sd_ in seeds_):
+                        return 2
+                    return 1 if kit.wait(curobo_client.ik, q_h, {f"ee_{s_t}": E_t, f"ee_{o_t}": ik.ee_pose(o_t, q_h)}) is not None else 0
+                ok_t = [reach_(t_) for t_ in (turns_r[:2] if need_all_ else turns_r[:4])]
+                if all(ok_t) if need_all_ else any(ok_t):
+                    arm_only_ = all(v_ == 2 for v_ in ok_t) if need_all_ else any(v_ == 2 for v_ in ok_t)
+                    if arm_only_ or str(job.get("peg_prefer_arm_only", "1")) == "0":
+                        ph = [(s_t, n, p_t)]
+                        break
+                    cand_.append((s_t, n, p_t))                        # reaches only by leaning (often into the other arm): the other hand is asked first
+                    out.append(f"      ({n}: the {s_t} hand reaches the {sh_plan} socket only with the torso leaning: the other hand asked first)")
+                    continue
+                out.append(f"      ({n}: the {s_t} hand picks it but reaches {sum(map(bool, ok_t))}/{len(ok_t)} turns over the {sh_plan} socket)")
+            if not ph and cand_ and str(job.get("peg_skip_lean", "0")) != "0":   # either hand reaches its socket only with the torso leaning (which stalls ~3 deg under the
+                out.append(f"   {n}: no hand reaches the {sh_plan} socket without the torso leaning: not picked (time kept for the other pegs)")   # peg: the pin often cannot go down)
+                return None
+            if not ph and cand_:
+                ph = [cand_[0]]
+            if not ph:
+                out.append(f"   {n}: no hand picks it and also reaches the {sh_plan} socket: not picked now")
+                return None
         for sh_t, Ts in (targets_ if only else []):                    # the socket known (a relay): a plan all the way in; unknown: the pick and lift alone (below)
             kit.obstacles([n, f"{sh_t}_socket"])
             for tight_ in (False, True):
@@ -2638,7 +3152,7 @@ def _run(bench, job, resources):
             for s_t in ((only,) if only else ("right", "left") if EST[n][1, 3] < 0 else ("left", "right")):
                 for tight_ in (False, True):
                     kit.plan("set_tight", tight_)
-                    p_t = kit.plan("peg_pick", s_t, q_aj, EST[n])
+                    p_t = peg_pick_plan(s_t, q_aj, EST[n])
                     kit.plan("set_tight", False)
                     if p_t:
                         ph = [(s_t, n, p_t)]
@@ -2661,7 +3175,29 @@ def _run(bench, job, resources):
                 out.append(f"   {n}: no inspection pose from its lift: not picked")
                 return None
         op, cl = ajar(s_, grasp.WIDTH["peg"]["y"], 0.010), kit.closed(s_, grasp.WIDTH["peg"]["y"])
-        q, ok_ = kit.go(q, {k: v for k, v in p_[0][0].items() if k.startswith(s_ + "_arm") or k.startswith("torso")}, op)
+        peg_audit('pick_start', n, s_)
+        goal_p = {k: v for k, v in p_[0][0].items() if k.startswith(s_ + "_arm") or k.startswith("torso")}
+        ok_ = False
+        if str(job.get("peg_pick_high", "1")) != "0":                 # over the pegs high (the torso lags under a lean and the hand sinks ~3-5 cm): 8 cm above the
+            E_pre = ik.ee_pose(s_, {**q, **goal_p})                     # pre-grasp pose first, then straight down to it; the hand lifted first if it is low now
+            if ik.ee_pose(s_, kit.q_now())[2, 3] < E_pre[2, 3] + 0.05:
+                E_u = ik.ee_pose(s_, q)
+                E_u[2, 3] = E_pre[2, 3] + 0.08
+                q, _ = kit.straight(q, s_, ik.ee_pose(s_, q), E_u, op, tmin=0.3)
+            E_hi = E_pre.copy()
+            E_hi[2, 3] += 0.08
+            sol_hi = ik.solve(s_, E_hi, {**q, **goal_p}, iters=150)
+            if sol_hi is not None:
+                q2_, ok_hi = kit.go(q, {**goal_p, **{k: sol_hi[k] for k in kit.ARM[s_]}}, op)
+                if ok_hi:
+                    q = q2_
+                    kit.settle(q, rounds=int(job.get("peg_settle_rounds", 3)))   # a short settle: the straight descent and arrive below correct the rest
+                    settle_arm(s_, q)                                  # but the arm itself there (a trailing wrist turns the fingers into the plate on the way down)
+                    q, ok_ = kit.straight(q, s_, ik.ee_pose(s_, q), E_pre, op, tmin=0.3)
+        if not ok_:
+            q, ok_ = kit.go(q, goal_p, op)
+        peg_audit('pick_over', n, s_, q_cmd={k: q[k] for k in kit.ARM[s_]}, q_meas={k: kit.q_now()[k] for k in kit.ARM[s_]},
+                  E_pre_yaw=float(np.degrees(np.arctan2(*ik.ee_pose(s_, {**q, **goal_p})[[1, 0], 0]))), ok_hi=bool(ok_))
         if not ok_:
             out.append(f"   {n}: no path to over it")
             return None
@@ -2675,6 +3211,7 @@ def _run(bench, job, resources):
             q, _ = kit.straight(q, s_, ik.ee_pose(s_, q), E_u, op, tmin=0.4)
             return None
         grasp_audit('peg_preclose', s_, n)
+        peg_audit('pick_down', n, s_)
         q = kit.drive(q, {**q, **cl}, 25)
         bench.advance(40)
         if not holding(s_, grasp.WIDTH["peg"]["y"]):                   # closed on nothing (the fingers shut past the plate): open, up, not this one
@@ -2686,10 +3223,14 @@ def _run(bench, job, resources):
             if pth:
                 q = kit.play(q, kit.plan("trajectory", q, {s_: pth}, None, kit.VMAX, 1.0 / 60, 0.5, False), op)
             return None
-        HOLD[n] = (s_, p_[1])
+        held_c = p_[1].copy()
+        if str(job.get("peg_centre", "1")) != "0":                      # where the plate sits along the closing axis, read off the fingers (the pick estimate is often ~7 mm off there)
+            centre_socket(s_, n, held_c, grasp.WIDTH["peg"]["y"], grasp.MID["peg"])
+        HOLD[n] = (s_, held_c)
         q = kit.move(q, {s_: p_[0][1][1]}, cl, {s_: p_[3]}, 0.8)      # lifted
-        kit.settle(q)
+        kit.settle(q, rounds=int(job.get("peg_settle_rounds", 3)))
         grasp_audit('peg_lift', s_, n)
+        peg_audit('picked_back', n, s_)
         return (s_, p_, pre_) if check_insp else (s_, p_)
 
     def relay_insert(s_, n, sh, width, force_turn=None):
@@ -2715,6 +3256,8 @@ def _run(bench, job, resources):
         free_ = [v for clr_ in (0.13, 0.10) for v in spots_ if all(np.linalg.norm(np.array(v) - o) >= clr_ for o in others_)]   # the free spots nearest the middle (both hands reach them), room round them
         tries_ = [(xy_, yaw_, True) for xy_ in free_[:4] for yaw_ in (0, 90, -90, 180)] + [(xy_, yaw_, False) for xy_ in free_ for yaw_ in (0, 90, -90, 180)]
         for xy_, yaw_, need_other in tries_:                           # first a way it lies that the other hand can take into the socket, else any
+            if need_other and PEG_DEADLINE[0] is not None and time.time() + 30 > PEG_DEADLINE[0]:
+                continue                                               # each check is a whole plan (~5 s of wall time): past the budget, just set it down
             ok_d = False
             Rz_ = R.from_euler("z", yaw_, degrees=True).as_matrix()
             T_d = np.eye(4)
@@ -2729,6 +3272,9 @@ def _run(bench, job, resources):
             if ok_d:
                 PEG_REST[n] = "down"
                 q, _ = kit.go(q, {k: RB.WORK[k] for k in kit.ARM[s_]}, kit.opened(s_))
+                if PEG_DEADLINE[0] is not None and time.time() + 30 > PEG_DEADLINE[0]:   # the other hand's pick, look and insert take ~30 s
+                    out.append(f"   {n}: set down for the other hand; not taken up again: past the peg time budget")
+                    return False
                 r_ = pick_peg_back(n, sh, only="left" if s_ == "right" else "right")
                 if r_ is None:
                     return False
@@ -2769,12 +3315,68 @@ def _run(bench, job, resources):
             k_[[kit.names.index(j) for j in kit.ARM[side]]] = SOFT_KX
         bench.arm.set_gains(kps=(kp0 * k_)[None], kds=(kd0 * np.sqrt(k_))[None])
 
-    def insert_held(s_, n, sh, held, width, box, key_known=False, retry=True, force_turn=None):
+    def hover_refine(s_, n, held):
+        """The held peg hovering over its socket, looked at by the head (head turned to it, no arm motion): the plate fitted on the head
+        stereo (fit_held) corrects where it sits in the hand. The corrected hold, or None."""
+        nonlocal q
+        import kin
+        import part_net
+        T_now = ik.ee_pose(s_, kit.q_now()) @ held
+        P_ = (T_now @ np.array([0, 0, 0.0255, 1.0]))[:3]
+        K0 = np.array([[400.0, 0, 320], [0, 400.0, 240], [0, 0, 1]])
+        h_ = {"head_0": q["head_0"], "head_1": q["head_1"]}
+        for _ in range(2):                                             # the head turned / pitched so the held peg is in the middle of the picture
+            for j_, c_, rng_ in (("head_0", 0, np.arange(-0.6, 0.61, 0.01)), ("head_1", 1, np.arange(-0.3, 1.31, 0.01))):
+                h_[j_] = float(min(rng_, key=lambda v_: np.nan_to_num(abs(kin.project(K0, kin.camera_pose("head", {**q, **h_, j_: v_}), [P_])[0][c_] - K0[c_, 2]), nan=1e9)))
+        q = kit.drive(q, {**q, **h_}, 20)
+        left_, right_, _, K_, T_ = stereo_view.capture(bench)
+        T_now = ik.ee_pose(s_, kit.q_now()) @ held
+        small_ = left_.reshape(480, 2, 640, 2, 3).mean(axis=(1, 3)).astype(np.uint8)
+        from concurrent.futures import ThreadPoolExecutor             # depth and the mask at the same time (the mask needs only the colour image)
+        ex_ = ThreadPoolExecutor(1)
+        f_d = ex_.submit(stereo_client.depth, left_, right_, K_, STEREO["head"], iters=int(job.get("peg_hover_iters", 8)))
+        inst = kit.wait(sam_client.parts, small_)
+        depth_ = kit.wait(f_d.result)
+        ex_.shutdown(wait=False)
+        m_peg = part_net.peg_mask([d0["mask"] for d0 in inst], K_, T_, T_now, 0.5)
+        if m_peg is None:
+            out.append(f"      ({n}: hover look: no mask on the held peg)")
+            return None
+        HOLD[n] = (s_, held)
+        return fit_held(s_, n, left_, right_, K_, T_, m_peg, T_now, depth_)
+
+    TORSO_COMP_ADDED = {}
+
+    def settle_arm(s_, q_, tol_deg=1.0, max_s=2.0):
+        """Hold q_ until this arm's joints are within tol_deg of it (the wrist roll, 8 Nm and 2.1 rad/s, trails a large turn by > 1 rad), at most max_s.
+        True if they got there."""
+        for _ in range(int(max_s * 120 / 6)):
+            qm_ = kit.q_now()
+            if max(abs(q_[k] - qm_[k]) for k in kit.ARM[s_] if k in q_) < np.radians(tol_deg):
+                return True
+            bench.advance(6)
+            kit.check()
+        return False
+
+    def insert_held(*a_, **k_):
+        """insert_held_ with any torso compensation it added (a torso stopped short under the peg) taken off again afterwards."""
+        TORSO_COMP_ADDED.clear()
+        try:
+            return insert_held_(*a_, **k_)
+        finally:
+            for k, d_ in TORSO_COMP_ADDED.items():
+                kit.comp[k] = kit.comp.get(k, 0.0) - d_
+            TORSO_COMP_ADDED.clear()
+
+    def insert_held_(s_, n, sh, held, width, box, key_known=False, retry=True, force_turn=None):
         """Hand s_ holds peg n pin down (`held`): carried over the socket of shape `sh`, pin first down, the other turn if it stops short (keyed / d_flat),
         let go, hand up and home. True if it went in."""
         nonlocal q
         Ts = EST[f"{sh}_socket"]
         cl, op = kit.closed(s_, width), kit.opened(s_)
+        t_i0 = bench.ticks
+        def t_i(label):                                                # diagnostic only: robot seconds spent so far in this insertion
+            out.append(f"      (insert timing {n}: {label} at {(bench.ticks - t_i0) / 120:.1f} s robot)")
         if not holding(s_, width):
             out.append(f"   {n}: not in the {s_} hand any more (lost before the carry)")
             HOLD.pop(n, None)
@@ -2795,7 +3397,9 @@ def _run(bench, job, resources):
         if tail is None:                                               # the arm is on an IK branch that does not reach (after a handover): over the socket by the
             why_ = kit.plan("pt_why")                                  # whole-body planner's own IK first, then the rest from there
             for turn_ in turns[:2]:                                    # one move over the socket (not one per turn: a round peg has 12), then every turn from there
+                kit.obstacles([n])                                     # a long move: its own socket is an obstacle too (a peg swung through it moves it)
                 q2_, ok_ = kit.go_pose(q, s_, motion_over(Ts, 0.12, turn_) @ inv(held), cl, {s_: box})
+                kit.obstacles([n, f"{sh}_socket"])
                 if not ok_:
                     continue
                 q = q2_
@@ -2803,22 +3407,251 @@ def _run(bench, job, resources):
                 if tail is not None:
                     out.append(f"   {n}: over its socket by a fresh arm pose first (turn {np.degrees(turn_):.0f})")
                 break
+        if tail is None:                                               # the whole-body IK (torso lean) over the socket, as the pick check found it; the tail from there
+            o_w = "right" if s_ == "left" else "left"
+            q_h = {**q, **{k: RB.WORK[k] for k in HOME_KEYS}}
+            for turn_ in turns[:2]:
+                sol_w = kit.wait(curobo_client.ik, q_h, {f"ee_{s_}": motion_over(Ts, 0.08, turn_) @ inv(held), f"ee_{o_w}": ik.ee_pose(o_w, q_h)})
+                if sol_w is None:
+                    continue
+                kit.obstacles([n])
+                q2_, ok_ = kit.go(q, {k: sol_w[k] for k in kit.ARM[s_] + list(TORSO_KEYS) if k in sol_w}, cl, {s_: box})
+                kit.obstacles([n, f"{sh}_socket"])
+                if not ok_:
+                    continue
+                q = q2_
+                tail = kit.plan("peg_tail", s_, q, held, Ts, turns, box)
+                if tail is not None:
+                    out.append(f"   {n}: over its socket by the whole-body IK pose first (turn {np.degrees(turn_):.0f})")
+                break
+        def synth_tail():
+            """No planned tail: the arm's own IK straight to the pose over the socket (at the present torso), each turn in order; a tail of that one pose."""
+            for turn_ in turns[:4]:
+                for sd_ in (q, {**q, **{k: RB.WORK[k] for k in kit.ARM[s_]}}):
+                    sol_ = ik.solve(s_, motion_over(Ts, 0.045, turn_) @ inv(held), sd_, iters=200)
+                    if sol_ is not None:
+                        out.append(f"   {n}: no planned tail: over its socket by the arm's own IK (turn {np.degrees(turn_):.0f})")
+                        return ([None, ([], [], [{**q, **sol_}])], held, turn_, box)
+            return None
+        if tail is None and str(job.get("peg_synth_tail", "1")) != "0":
+            tail = synth_tail()
         if tail is None:
             out.append(f"   {n}: the {s_} hand has no way to the {sh} socket ({why_})")
             return False
-        q = kit.move(q, {s_: tail[0][1][0] + tail[0][1][1] + tail[0][1][2]}, cl, {s_: tail[3]})   # carry, turn, over the socket
-        kit.settle(q)
+        def travel_(tl_, q0_):                                         # joint travel along the carry waypoints [rad]: a wandering IK branch makes a slow, long carry
+            keys_ = kit.ARM[s_] + list(TORSO_KEYS)
+            pts_ = [q0_] + tl_[0][1][0] + tl_[0][1][1] + tl_[0][1][2]
+            return float(sum(max(abs(b_.get(k, a_.get(k, 0.0)) - a_.get(k, 0.0)) for k in keys_) for a_, b_ in zip(pts_, pts_[1:])))
+        tr0_ = travel_(tail, q)
+        if tr0_ > 4.0:                                                 # over the socket by the whole-body planner's own IK first, then the short tail from there
+            for turn_ in turns[:2]:
+                kit.obstacles([n])
+                q2_, ok_ = kit.go_pose(q, s_, motion_over(Ts, 0.12, turn_) @ inv(held), cl, {s_: box})
+                kit.obstacles([n, f"{sh}_socket"])
+                if not ok_:
+                    continue
+                q = q2_                                                # the arm moved: the old tail no longer starts here
+                tail = kit.plan("peg_tail", s_, q, held, Ts, turns, box)
+                if tail is None and str(job.get("peg_synth_tail", "1")) != "0":
+                    tail = synth_tail()
+                if tail is None:
+                    out.append(f"   {n}: carry waypoints wandered {tr0_:.1f} rad; over its socket by a fresh arm pose, but no tail from there")
+                    return False
+                out.append(f"   {n}: carry waypoints wandered {tr0_:.1f} rad: over its socket by a fresh arm pose first, then {travel_(tail, q):.1f} rad")
+                break
+        t_i(f'planned ({travel_(tail, q):.1f} rad of carry waypoints)')
+        legs_ = tail[0][1][0] + tail[0][1][1] + tail[0][1][2]             # carry, turn, over the socket
+        goal_ = {k: legs_[-1][k] for k in kit.ARM[s_] + list(TORSO_KEYS) if k in legs_[-1]}
+        sol_a = ik.solve(s_, motion_over(Ts, 0.045, tail[2]) @ inv(tail[1]), {**q, **{k: legs_[-1][k] for k in kit.ARM[s_] if k in legs_[-1]}}, iters=200)
+        if sol_a is not None and str(job.get("peg_keep_torso", "1")) != "0":   # the arm alone at the present torso: a moved torso lags ~3 deg under load (= ~50 mm at the hand)
+            goal_ = {k: sol_a[k] for k in kit.ARM[s_]}
+        direct_ = kit._trajectory(q, {s_: [{**q, **goal_}]}, {s_: tail[3]}) if goal_ and str(job.get("peg_direct", "1")) != "0" else None
+        if direct_ is not None:                                        # one collision-checked joint move to the pose over the socket: the waypoint chain's uneven steps slowed the whole carry
+            q = kit.play(q, direct_, cl)
+            t_i(f'carried straight to over the socket ({len(direct_) / 60:.1f} s; waypoint carry has {len(legs_)} steps)')
+        else:
+            ok_p = False
+            if goal_ and str(job.get("peg_plan_carry", "1")) != "0":  # the planner's own path to that joint goal (the waypoint chain is slow: ~14 s)
+                kit.obstacles([n])
+                q2_, ok_p = kit.go(q, goal_, cl, {s_: tail[3]})
+                kit.obstacles([n, f"{sh}_socket"])
+                if ok_p:
+                    q = q2_
+                    t_i('carried by a planned path to over the socket')
+            if not ok_p:
+                q = kit.move(q, {s_: legs_}, cl, {s_: tail[3]})
+                t_i('carried along the waypoints')
+        kit.settle(q, rounds=int(job.get("peg_settle_rounds", 3)))   # short: the hover look, soft-arm arrival and sag fix below correct the rest
+        settle_arm(s_, q)
+        t_i('settled')
         held, turn = tail[1], tail[2]
+        gap_c = float(np.linalg.norm(ik.ee_pose(s_, kit.q_now())[:3, 3] - ik.ee_pose(s_, q)[:3, 3]))
+        if gap_c > 0.015:                                              # the arm does not get where it was sent: which joints lag (diagnostics), then the waypoint carry from here
+            qm_ = kit.q_now()
+            lag_ = sorted(((abs(q[k] - qm_[k]), k) for k in kit.ARM[s_] + list(TORSO_KEYS) if k in q), reverse=True)[:3]
+            out.append(f"   {n}: hand {gap_c * 1000:.0f} mm from where it was sent after the carry; lagging joints "
+                       + ", ".join(f"{k} {np.degrees(e):.1f} deg" for e, k in lag_))
+            t_lag_ = {k: q[k] - qm_[k] for k in TORSO_KEYS if k in q and abs(q[k] - qm_[k]) > np.radians(0.5)}
+            if t_lag_ and str(job.get("peg_torso_resolve", "1")) != "0":   # the torso stops short under the load (torso_1 at its 270 Nm limit): the same torso command kept
+                for k, d_ in t_lag_.items():                           # (moved into the compensation), the plans told where the torso really is, the arm solved there
+                    kit.comp[k] = kit.comp.get(k, 0.0) + d_
+                    q[k] = qm_[k]
+                    TORSO_COMP_ADDED[k] = TORSO_COMP_ADDED.get(k, 0.0) + d_
+                E_t = motion_over(Ts, 0.045, turn) @ inv(held)
+                sol_m = ik.solve(s_, E_t, q, iters=200)
+                if sol_m is not None:
+                    q = kit.drive(q, {**q, **{k: sol_m[k] for k in kit.ARM[s_]}}, 40)
+                    kit.settle(q, rounds=3)
+                    gap_c = float(np.linalg.norm(ik.ee_pose(s_, kit.q_now())[:3, 3] - E_t[:3, 3]))
+                    out.append(f"   {n}: arm solved again at the torso it reached ({', '.join(f'{k} {np.degrees(d_):.1f} deg short' for k, d_ in t_lag_.items())}): hand {gap_c * 1000:.0f} mm from over the socket")
+                else:
+                    out.append(f"   {n}: no arm pose over the socket at the torso it reached")
+            if direct_ is not None and gap_c > 0.015:
+                q_now_ = {**q, **{k: qm_[k] for k in kit.ARM[s_] + list(TORSO_KEYS)}}
+                tail_w = kit.plan("peg_tail", s_, q_now_, held, Ts, turns, box)
+                if tail_w is not None:
+                    q = kit.move(q_now_, {s_: tail_w[0][1][0] + tail_w[0][1][1] + tail_w[0][1][2]}, cl, {s_: tail_w[3]})
+                    kit.settle(q)
+                    tail = tail_w
+                    held, turn = tail[1], tail[2]
+                    out.append(f"   {n}: carried again along the waypoints: {np.linalg.norm(ik.ee_pose(s_, kit.q_now())[:3, 3] - ik.ee_pose(s_, q)[:3, 3]) * 1000:.0f} mm off")
+        HOLD[n] = (s_, held)
+        peg_audit('hover', n, s_, socket=f"{sh}_socket", turn=turn)
+        fitted_ = False
+        if str(job.get("peg_hover_look", "1")) != "0":                # the head turned to the hovering peg: its place in the hand fitted on the head stereo, no show pose
+            held2 = hover_refine(s_, n, held)
+            fitted_ = held2 is not None
+            if held2 is not None and (abs((held2[:3, 3] - held[:3, 3])[2]) > float(job.get("peg_hover_max_z_mm", 12.0)) / 1000
+                                      or np.linalg.norm(held2[:3, 3] - held[:3, 3]) > float(job.get("peg_hover_max_mm", 15.0)) / 1000):
+                out.append(f"      ({n}: hover look moved the hold by {np.round((held2[:3, 3] - held[:3, 3]) * 1000, 1)} mm: not a plausible slip in the fingers, the hold kept)")
+                held2 = None
+            if held2 is not None and np.linalg.norm(held2[:3, 3] - held[:3, 3]) < float(job.get("peg_hover_min_mm", 1.5)) / 1000:
+                out.append(f"      ({n}: hover look within {np.linalg.norm(held2[:3, 3] - held[:3, 3]) * 1000:.1f} mm of the hold: kept the hold (the fit's own noise is ~2-3 mm))")
+                held2 = None
+            if held2 is not None:
+                d_h = np.linalg.norm(held2[:3, 3] - held[:3, 3])
+                held = held2
+                HOLD[n] = (s_, held)
+                if d_h > 0.001:                                        # back over the socket with the corrected hold
+                    pth_h = kit.plan("straight", s_, q, ik.ee_pose(s_, q), motion_over(Ts, 0.045, turn) @ inv(held), 0.002)
+                    if pth_h:
+                        q = kit.move(q, {s_: pth_h}, cl, {s_: tail[3]}, 0.0)
+                t_i(f'hover look: hold corrected by {d_h * 1000:.1f} mm')
+                peg_audit('hover_refined', n, s_, socket=f"{sh}_socket", turn=turn, shift_mm=d_h * 1000)
         pth = kit.plan("straight", s_, q, motion_over(Ts, 0.045, turn) @ inv(held), motion_over(Ts, 0.017, turn) @ inv(held), 0.001)
         kit.obstacles([n] + list(in_bin))                              # the last 28 mm straight down: the plate (72 x 54) stays over this socket's top (84 x 66)
         soft_arm(s_, True)                                             # pin first in a compliant arm: a pin on the rim gives way, it does not shove the socket
         bench.advance(20)
-        kit.arrive(q, [s_], tol=0.001, rounds=6)                       # a closed-loop touch-up over the socket in that softer arm (it sags more), as the sockets get over their slots
+        gap_a = kit.arrive(q, [s_], tol=0.001, rounds=6)               # a closed-loop touch-up over the socket in that softer arm (it sags more), as the sockets get over their slots
+        e_xy_ = (ik.ee_pose(s_, kit.q_now())[:3, 3] - (motion_over(Ts, 0.045, turn) @ inv(held))[:3, 3]) * 1000
+        t_i(f'soft arm arrived (gap {gap_a * 1000:.1f} mm; hand vs over-socket target {np.round(e_xy_, 1)} mm)')
+        E_h = motion_over(Ts, 0.045, turn) @ inv(held)
+        d_off = np.zeros(3)                                            # where the hand is sent minus where it should be: the arm's (or torso's) sag, sent against it
+        def resid_():
+            return float(np.linalg.norm(ik.ee_pose(s_, kit.q_now())[:3, 3] - E_h[:3, 3]))
+        if resid_() > 0.06:                                            # not over the socket at all (a carry stopped by the collision guard): there by a planned move first
+            out.append(f"   {n}: hand {resid_() * 1000:.0f} mm from over the socket after the carry: planned there again")
+            q2_, ok_g = kit.go_pose(q, s_, E_h, cl, {s_: tail[3]})
+            if ok_g:
+                q = q2_
+                kit.settle(q)
+        def cart_fix(cap):
+            nonlocal q, d_off
+            for _ in range(4):
+                err_ = ik.ee_pose(s_, kit.q_now())[:3, 3] - E_h[:3, 3]
+                if np.linalg.norm(err_) < 0.0008:
+                    break
+                d_new = d_off - err_
+                if np.linalg.norm(d_new) > cap:
+                    break
+                E_c = E_h.copy()
+                E_c[:3, 3] += d_new
+                sol_c = ik.solve(s_, E_c, q, iters=100)
+                if sol_c is None:
+                    break
+                d_off = d_new
+                q = kit.drive(q, {**q, **{k: sol_c[k] for k in kit.ARM[s_]}}, 10)
+                bench.advance(15)
+        use_fix_ = str(job.get("peg_cart_fix", "1")) != "0"
+        if use_fix_:
+            cart_fix(float(job.get("peg_fix_cap_mm", 75)) / 1000)
+        r_a = resid_() if use_fix_ else gap_a
+        odd_ = r_a > (0.004 if use_fix_ else 0.010)                    # the hand is not over the socket (pressed on something / the peg moved): no descent, no release
+        if odd_:                                                       # a soft arm stretched far can sag under gravity: stiff again, touched up, then the descent in the stiff arm
+            soft_arm(s_, False)
+            kit.precision_sides.add(s_)
+            gap_b = kit.arrive(q, [s_], tol=0.001, rounds=6)
+            if use_fix_:
+                cart_fix(float(job.get("peg_fix_cap_mm", 75)) / 1000)
+                gap_b = resid_()
+            out.append(f"   {n}: soft arm {r_a * 1000:.0f} mm off over the socket; stiff again: {gap_b * 1000:.1f} mm")
+            odd_ = gap_b > 0.004
+            if gap_b > 0.020:                                          # the pose itself is not reached even stiff: measuring the hold again does not help
+                retry = False
+        if odd_:
+            out.append(f"   {n}: hand {r_a * 1000:.0f} mm off its pose over the socket: not let down there")
+            pth = None
+        elif use_fix_:
+            E_d = motion_over(Ts, 0.017, turn) @ inv(held)
+            E_d[:3, 3] += d_off
+            pth = kit.plan("straight", s_, q, ik.ee_pose(s_, q), E_d, 0.001)
+            t_i(f'sent {np.round(d_off * 1000, 1)} mm against the sag: hand {np.round((ik.ee_pose(s_, kit.q_now())[:3, 3] - E_h[:3, 3]) * 1000, 1)} mm from over the socket')
+        if not pth and not odd_ and str(job.get("peg_descent_ik", "1")) != "0":   # no straight line down (the planner's step IK failed): the bottom pose solved alone, one slow step
+            E_b = motion_over(Ts, 0.017, turn) @ inv(held)
+            E_b[:3, 3] += d_off
+            sol_b = None
+            rng_b = np.random.default_rng(0)
+            seeds_b = [q, {**q, **{k: goal_[k] for k in kit.ARM[s_] if k in goal_}}, {**q, **{k: RB.WORK[k] for k in kit.ARM[s_]}}] + \
+                      [{**q, **{k: q[k] + float(rng_b.uniform(-0.15, 0.15)) for k in kit.ARM[s_]}} for _ in range(8)]
+            for seed_b in seeds_b:                                     # near-by seeds too (an arm re-solved at a stalled torso sits at its reach edge; the local IK stalls)
+                sol_b = ik.solve(s_, E_b, seed_b, iters=300)
+                if sol_b is not None and max(abs(sol_b[k] - q[k]) for k in kit.ARM[s_]) < 0.6:   # a small move only (no swing over the bin)
+                    break
+                sol_b = None
+            if sol_b is not None:
+                pth = [{**q, **{k: sol_b[k] for k in kit.ARM[s_]}}]
+                out.append(f"   {n}: no straight path down over the socket: the bottom pose solved alone, one slow step")
+            else:
+                lim_ = {k: (round(float(q[k] - ik.LIMITS[k][0]), 2), round(float(ik.LIMITS[k][1] - q[k]), 2)) for k in kit.ARM[s_]}
+                near_ = {k: v_ for k, v_ in lim_.items() if min(v_) < 0.15}
+                sol_f = ik.solve(s_, E_b, q, iters=600, margin=0.0)
+                out.append(f"   {n}: no straight path down over the socket and no pose at the bottom (joints near a limit: {near_}; "
+                           f"without the joint margin: {'solved, ' + str({k: round(sol_f[k] - q[k], 2) for k in kit.ARM[s_]}) if sol_f is not None else 'not solved either'}; "
+                           f"hand {np.round(ik.ee_pose(s_, q)[:3, 3], 3)}, bottom {np.round(E_b[:3, 3], 3)})")
+                if str(job.get("peg_unreach_relay", "0")) != "0":      # this hand cannot get the pin down there at all: up, and the other hand puts it in (relay)
+                    soft_arm(s_, False)
+                    E_u = ik.ee_pose(s_, q)
+                    E_u[2, 3] += 0.06
+                    q, _ = kit.straight(q, s_, ik.ee_pose(s_, q), E_u, cl, {s_: tail[3]}, tmin=0.4)
+                    out.append(f"   {n}: handed to the other hand (set down in the middle, picked again, put in)")
+                    return False
         if pth:
             q = kit.move(q, {s_: pth}, cl, {s_: tail[3]}, 1.5)        # pin first, slow
         bench.advance(30)
+        t_i('descended')
         short = ik.ee_pose(s_, kit.q_now())[2, 3] - (motion_over(Ts, 0.017, turn) @ inv(held))[2, 3]
         out.append(f"   {n}: hand {short * 1000:+.1f} mm from where it was sent (turn {np.degrees(turn):.0f})")
+        peg_audit('descended', n, s_, socket=f"{sh}_socket", turn=turn, short_mm=short * 1000)
+        if not holding(s_, width):                                     # nothing between the fingers: the peg fell out on the way (the hand then reaches any depth)
+            out.append(f"   {n}: not in the {s_} hand any more at the socket (fingers {[round(abs(kit.q_now()[f_]) * 1000, 1) for f_ in RB.FINGERS[s_]]} mm): not counted")
+            soft_arm(s_, False)
+            HOLD.pop(n, None)
+            E_u = ik.ee_pose(s_, q)
+            E_u[2, 3] += 0.08
+            q, _ = kit.straight(q, s_, ik.ee_pose(s_, q), E_u, op, tmin=0.3)
+            kit.obstacles([])
+            q, _ = kit.go(q, {k: RB.WORK[k] for k in kit.ARM[s_]}, op)
+            peg_audit('result_lost', n, s_, socket=f"{sh}_socket")
+            return "out"
+        if short < -0.008:                                             # well below a seated peg: it slid in the fingers or tilted, not a real 'in'
+            out.append(f"   {n}: hand {-short * 1000:.0f} mm below the seated depth: the peg moved in the hand, not counted as in")
+            odd_ = True
+        if odd_:
+            short = 1.0
+        if not odd_ and short > float(job.get("peg_wrong_mm", 25.0)) / 1000:   # the pin did not enter at all (a wrong turn stops ~10-16 mm up): not this socket's shape
+            out.append(f"   {n}: stopped {short * 1000:.0f} mm up: the pin does not enter at all; the {sh} label of this socket is doubted, no search")
+            BAD_SOCKET.add(sh)
+            odd_, retry = True, False
         n_try_, n_skip_ = 0, 0
         if short > 0.004:                                              # log only: how the real peg sits over the real socket at the first try
             m_s0, Ts_t0, _ = match_gt(Ts[:2, 3])
@@ -2851,26 +3684,160 @@ def _run(bench, job, resources):
                     break
             return short
 
+        def spiral(turn_, short):
+            """The pin resting on the rim: pressed lightly (soft arm, sent `d_off` against its sag) and slid along a spiral round the spot until it drops in.
+            The arm's joints for a shift (dx, dy) are linear in it over a few mm (three IK solves), so the sweep is a stream of joint targets, one per tick,
+            no planning. The new shortfall."""
+            nonlocal q
+            E0 = motion_over(Ts, 0.017, turn_) @ inv(held)
+            E0[:3, 3] += d_off
+            z_c = ik.ee_pose(s_, kit.q_now())[2, 3]                    # where the pin rests now
+            press = float(job.get("peg_press_mm", 3.0)) / 1000
+            r_max, pitch, v_ = (float(job.get(k_, d_)) / 1000 for k_, d_ in (("peg_spiral_mm", 6.0), ("peg_pitch_mm", 1.5), ("peg_spiral_v", 25.0)))
+            def at(dx, dy, z):
+                E_ = E0.copy()
+                E_[:2, 3] += (dx, dy)
+                E_[2, 3] = z
+                return E_
+            sols = []
+            for E_ in (at(0, 0, z_c - press + d_off[2]), at(0.004, 0, z_c - press + d_off[2]), at(0, 0.004, z_c - press + d_off[2]), at(0, 0, E0[2, 3] - 0.002)):
+                s0_ = ik.solve(s_, E_, q, iters=200)
+                if s0_ is None:
+                    out.append(f"      ({n}: spiral: no IK round the spot)")
+                    return short
+                sols.append(np.array([s0_[k] for k in kit.ARM[s_]]))
+            qc_, qx_, qy_, qd_ = sols
+            def qa(dx, dy, down=False):
+                v2_ = (qd_ if down else qc_) + (qx_ - qc_) * dx / 0.004 + (qy_ - qc_) * dy / 0.004
+                return {**q, **dict(zip(kit.ARM[s_], v2_))}
+            t0_ = bench.ticks
+            q = kit.drive(q, qa(0, 0), 6)                              # lighter press: only `press` below where it rests
+            bench.advance(12)
+            z_r = ik.ee_pose(s_, kit.q_now())[2, 3]
+            th, k_, dropped, ds_, false_ = 0.0, 0, None, v_ / 120, 0
+            while True:
+                r_ = pitch * th / (2 * np.pi)
+                if r_ > r_max:
+                    break
+                th += ds_ / max(r_, 0.0015)
+                dx, dy = r_ * np.cos(th), r_ * np.sin(th)
+                q = qa(dx, dy)
+                kit._target(q)
+                bench.advance(1)
+                k_ += 1
+                if k_ % 3 == 0:
+                    kit.check()
+                    if ik.ee_pose(s_, kit.q_now())[2, 3] < z_r - 0.0015:   # it gave way: the pin is over its hole (or a dip on the rim)
+                        q = kit.drive(q, qa(dx, dy, down=True), 20)
+                        bench.advance(30)
+                        short = ik.ee_pose(s_, kit.q_now())[2, 3] - (E0[2, 3] - d_off[2])
+                        if short <= 0.004 or false_ >= 3:
+                            dropped = (dx, dy)
+                            break
+                        false_ += 1                                    # not in: back to the light press there, the spiral goes on
+                        q = kit.drive(q, qa(dx, dy), 10)
+                        bench.advance(8)
+            if dropped is None:
+                q = kit.drive(q, qa(0, 0), 6)
+                out.append(f"      ({n}: spiral to {r_max * 1000:.0f} mm, pressed {(z_c - z_r) * 1000:.1f} mm, {k_} ticks, {(bench.ticks - t0_) / 120:.1f} s: no drop)")
+                return ik.ee_pose(s_, kit.q_now())[2, 3] - (E0[2, 3] - d_off[2])
+            out.append(f"   {n}: dropped in the spiral at a shift of {np.round(np.array(dropped) * 1000, 1)} mm after {k_} ticks "
+                       f"({(bench.ticks - t0_) / 120:.1f} s, {false_} false dips): {short * 1000:+.1f} mm from the seat")
+            return short
+
+        def press_jam(short):
+            """The pin caught part way in its hole (4-9 mm short: on the rim it stops ~10 mm up): let go, hand up, fingers shut, the plate's back pressed
+            down by the fingertips (soft arm). True if the plate went down by about the shortfall after the fingertips met it."""
+            nonlocal q
+            z_j = ik.ee_pose(s_, kit.q_now())[2, 3]
+            t0_ = bench.ticks
+            q = kit.drive(q, {**q, **ajar(s_, width, 0.008)}, 20)
+            bench.advance(15)
+            HOLD.pop(n, None)
+            E_ = ik.ee_pose(s_, q).copy()
+            lift_p = float(job.get("peg_press_lift_mm", 30)) / 1000
+            E_[2, 3] = z_j + lift_p
+            sol_ = ik.solve(s_, E_, q, iters=150)
+            if sol_ is None:
+                return False
+            q = kit.drive(q, {**q, **{k: sol_[k] for k in kit.ARM[s_]}}, 20)
+            q = kit.drive(q, {**q, **kit.closed(s_, 0.030)}, 20)
+            E_[2, 3] = z_j + 0.022 - short - 0.004
+            sol_ = ik.solve(s_, E_, q, iters=150)
+            if sol_ is None:
+                return False
+            qa_ = np.array([q[k] for k in kit.ARM[s_]])
+            qb_ = np.array([sol_[k] for k in kit.ARM[s_]])
+            n_t = max(10, int((lift_p - 0.022 + short + 0.004) / (float(job.get("peg_press_v_mm", 35)) / 1000) * 120))
+            z_hit = None
+            for k_ in range(1, n_t + 1):
+                q = {**q, **dict(zip(kit.ARM[s_], qa_ + (qb_ - qa_) * k_ / n_t))}
+                kit._target(q)
+                bench.advance(1)
+                if k_ % 3 == 0:
+                    kit.check()
+                    z_a = ik.ee_pose(s_, kit.q_now())[2, 3]
+                    if z_hit is None and z_a - ik.ee_pose(s_, q)[2, 3] > 0.002:
+                        z_hit = z_a
+            bench.advance(40)
+            z_end = ik.ee_pose(s_, kit.q_now())[2, 3]
+            went_ = (z_hit - z_end) if z_hit is not None else 0.0
+            ok_ = z_hit is not None and went_ > short - 0.002
+            out.append(f"   {n}: caught {short * 1000:.1f} mm up: let go and pressed the plate down with the fingertips: it went {went_ * 1000:.1f} mm "
+                       f"after they met it ({'seated' if ok_ else 'not seated'}, {(bench.ticks - t0_) / 120:.1f} s)")
+            return ok_
+
         asym_ = sh in ("keyed", "d_flat", "dual")                     # the other way round does not fit: a peg stopped well up (> 6 mm) is turned first, no pushing
-        if short > 0.004 and not (asym_ and short > 0.006):
+        use_spiral_ = str(job.get("peg_spiral", "1")) != "0"
+        jam_lo_ = 0.0008 if sh == "d_flat" else 0.004                  # d_flat stops a few mm short even when it counts as in (truth: 3 mm up): pressed too
+        press_all_ = str(job.get("peg_press_all", "1")) != "0" and short <= jam_lo_   # counted in by the hand's depth: pressed anyway (a peg ~3 mm up in a slipped hold reads as in)
+        if (jam_lo_ < short or press_all_) and short < float(job.get("peg_jam_mm", 9.0)) / 1000 and not odd_ and str(job.get("peg_press_jam", "1")) != "0":
+            ok_j = press_jam(max(short, 0.0))
+            peg_audit('pressed', n, s_, socket=f"{sh}_socket", seated=bool(ok_j))
+            soft_arm(s_, False)
+            E_up = ik.ee_pose(s_, q)
+            E_up[2, 3] += 0.08
+            pth = kit.plan("straight", s_, q, ik.ee_pose(s_, q), E_up)
+            if pth:
+                q = kit.play(q, kit.plan("trajectory", q, {s_: pth}, None, kit.VMAX, 1.0 / 60, 0.6, False), kit.closed(s_, 0.030))
+            kit.obstacles([])
+            q, _ = kit.go(q, {k: RB.WORK[k] for k in kit.ARM[s_]}, op)
+            peg_audit('result_in' if ok_j else 'result_jam', n, s_, socket=f"{sh}_socket")
+            return "in"                                                # left in its socket either way: nothing else goes there
+        wrong_turn_ = asym_ and short > float(job.get("peg_wrong_turn_mm", 14.0)) / 1000   # keyed / d_flat / dual stopped 12-16 mm up: the wrong turn (a pin on the rim stops ~10-12): turned, no spiral
+        if use_spiral_ and short > 0.004 and not odd_ and not wrong_turn_:   # on the rim (a few mm off) or the wrong turn: the spiral first, it is cheap
+            short = spiral(turn, short)
+        elif short > 0.004 and not odd_ and not (asym_ and short > 0.006):
             short = search(turn, short)
         if n_try_ or n_skip_:
             out.append(f"      ({n}: search round the spot: {n_try_} probes, {n_skip_} without a straight path, {short * 1000:.1f} mm short after)")
-        if short > 0.004 and sh in ("keyed", "d_flat", "dual"):       # the key / flat (or the dual pins, not quite centred) the other way: up, the turned pose solved afresh (the wrist cannot spin 180 in place), down
+        if short > 0.004 and not odd_ and sh in ("keyed", "d_flat", "dual"):   # the key / flat (or the dual pins, not quite centred) the other way: up, the turned pose solved afresh (the wrist cannot spin 180 in place), down
             pth = kit.plan("straight", s_, q, ik.ee_pose(s_, q), motion_over(Ts, 0.045, turn) @ inv(held), 0.015)
             if pth:
                 q = kit.move(q, {s_: pth}, cl, {s_: tail[3]}, 0.8)
             E2 = motion_over(Ts, 0.045, turn + np.pi) @ inv(held)
             sol2 = None
-            for seed2 in (q, {**q, **{k: RB.WORK[k] for k in kit.ARM[s_]}}):
+            j6_ = kit.ARM[s_][-1]                                       # the wrist's last joint turned half a turn as a seed: the same arm pose, the peg the other way
+            for seed2 in (q, {**q, j6_: q[j6_] - np.pi}, {**q, j6_: q[j6_] + np.pi}, {**q, **{k: RB.WORK[k] for k in kit.ARM[s_]}}):
                 sol2 = ik.solve(s_, E2, seed2, iters=200)
                 if sol2 is not None:
                     break
             ok2 = False
+            prec_ = set(kit.precision_sides)                           # a large move to the turned pose: ordinary caps (the insert caps made it ~6 s)
+            kit.precision_sides.clear()
             if sol2 is not None:
                 q, ok2 = kit.go(q, {k: sol2[k] for k in kit.ARM[s_]}, cl, {s_: tail[3]})
             if not ok2:                                                # the whole-body planner's own IK and path, the held peg kept
                 q, ok2 = kit.go_pose(q, s_, E2, cl, {s_: tail[3]})
+            if not ok2:                                                # the torso leaning too (as the pick check allowed): cuRobo's whole-body IK, then a checked move there
+                o_w = "right" if s_ == "left" else "left"
+                q_h = {**q, **{k: RB.WORK[k] for k in HOME_KEYS}}
+                sol_w = kit.wait(curobo_client.ik, q_h, {f"ee_{s_}": E2, f"ee_{o_w}": ik.ee_pose(o_w, q)})
+                if sol_w is not None:
+                    q, ok2 = kit.go(q, {k: sol_w[k] for k in kit.ARM[s_] + list(TORSO_KEYS) if k in sol_w}, cl, {s_: tail[3]})
+                    if ok2:
+                        out.append(f"   {n}: the turned pose reached with the torso leaning")
+            kit.precision_sides.update(prec_)
             pth = kit.plan("straight", s_, q, E2, motion_over(Ts, 0.017, turn + np.pi) @ inv(held), 0.001) if ok2 else None
             if pth:
                 q = kit.move(q, {s_: pth}, cl, {s_: tail[3]}, 1.5)
@@ -2882,10 +3849,15 @@ def _run(bench, job, resources):
                 out.append(f"   {n}: the turned pose is out of the {s_} hand's reach: handed on to the other hand (turn {np.degrees(turn + np.pi):.0f})")
                 return ("turn", turn + np.pi)
             if pth and short > 0.004:                                  # turned: now the small search round that pose
-                short = search(turn + np.pi, short)
+                short = spiral(turn + np.pi, short) if use_spiral_ else search(turn + np.pi, short)
             if n_try_ or n_skip_:
                 out.append(f"      ({n}: search round the turned pose: {n_try_} probes in all, {short * 1000:.1f} mm short after)")
         soft_arm(s_, False)
+        t_i('search and turns done')
+        if PEG_DEADLINE[0] is not None and time.time() + 35 > PEG_DEADLINE[0]:
+            retry = False                                              # no time left for a second measurement and try
+        if fitted_ and str(job.get("peg_retry_after_fit", "0")) == "0":
+            retry = False                                              # its place in the hand was measured over the socket already: measuring again rarely helps (a wrong label / turn does not change)
         if short > 0.004 and retry and holding(s_, width):             # not in: up, where it sits in the hand measured again by the head camera, one more go
             E_u = ik.ee_pose(s_, q)
             E_u[2, 3] += 0.06
@@ -2896,7 +3868,7 @@ def _run(bench, job, resources):
             peg_from_head(s_, n, None, width)
             if n in HOLD and holding(s_, width):
                 held2 = HOLD[n][1]
-                return insert_held(s_, n, sh, held2, width, (held2 @ inv(held) @ box[0], box[1]), key_known, retry=False, force_turn=force_turn)
+                return insert_held_(s_, n, sh, held2, width, (held2 @ inv(held) @ box[0], box[1]), key_known, retry=False, force_turn=force_turn)
         if short > 0.004:                                          # still not in: never let go over the socket; up and set it down on the table
             m_s, Ts_t, _ = match_gt(Ts[:2, 3])                         # log only: how the real peg sits over the real socket
             m_p = min((m for m in kit.PARTS if m.endswith("_peg")), key=lambda m: np.linalg.norm(GT(m)[:3, 3] - (ik.ee_pose(s_, kit.q_now()) @ held)[:3, 3]))
@@ -2925,9 +3897,15 @@ def _run(bench, job, resources):
             HOLD.pop(n, None)
             kit.obstacles([])
             q, _ = kit.go(q, {k: RB.WORK[k] for k in kit.ARM[s_]}, op)
+            peg_audit('result_out', n, s_, socket=f"{sh}_socket")
             return "out"                                           # not in: set down, its socket stays empty
         op_r = ajar(s_, width, 0.008)                                  # just open: wide open the fingers would reach into the next socket
         q = kit.drive(q, {**q, **op_r}, 30)                            # let go (the fingertips stand proud of the plate: it drops the last mm)
+        fs_ = [round(abs(kit.q_now()[f_]) * 1000, 1) for f_ in RB.FINGERS[s_]]
+        if sum(fs_) / 1000 < width + 0.008:                            # the fingers did not open past the plate (wedged on it): opened wide, else it comes up with the hand
+            op_r = kit.opened(s_)
+            q = kit.drive(q, {**q, **op_r}, 30)
+            out.append(f"   {n}: the fingers stayed at {fs_} mm after letting go: opened wide")
         HOLD.pop(n, None)
         E_up = ik.ee_pose(s_, q)
         E_up[2, 3] += 0.10
@@ -2938,6 +3916,7 @@ def _run(bench, job, resources):
             out.append(f"   {n}: no straight way up after letting go")
         kit.obstacles([])
         q, _ = kit.go(q, {k: RB.WORK[k] for k in kit.ARM[s_]}, op)
+        peg_audit('result_in', n, s_, socket=f"{sh}_socket")
         return "in"
 
     def tip_peg(n, degs=(45, 55, 40)):
@@ -3085,6 +4064,7 @@ def _run(bench, job, resources):
                     why_t.append(f"{axis}{off_ * 1000:+.0f}: no path over it ({kit.plan('last_hit')})")
                     continue
                 q = q2
+                settle_arm(A, q)                                       # the wrist turned before the fingers go down round the plate
                 q, ok_ = kit.straight(q, A, Tp, Tg, aj_, tmin=0.6)
                 if not ok_:
                     why_t.append(f"{axis}{off_ * 1000:+.0f}: descent blocked ({kit.plan('last_hit')})")
@@ -3127,27 +4107,49 @@ def _run(bench, job, resources):
         2. pin-down pegs (shape unseen): picked by their plate's back, shown to the other wrist from below, put in if their socket is in the bin."""
         nonlocal q
         t_p = time.time()
+        TICK_TAG[0] = 'pegs'
+        kit.peg_clock = str(job.get("peg_clock", "1")) != "0"         # socket-phase smooth clocks for peg moves too
+        kit.peg_compress = str(job.get("peg_compress", "1")) != "0"   # peg moves far below their caps played on a compressed clock
+        kit.peg_retime = str(job.get("peg_retime", "1"))                 # peg moves (not the insertion itself) on a minimum-jerk clock over their arc length
+        budget_ = float(job.get("peg_budget", 0))                      # peg-phase wall seconds (0: none): no new task that would not fit
+
+        tot_b = float(job.get("total_budget", 0))                     # wall seconds for sockets + pegs, as graded (0: none)
+
+        def over_budget(cost, what):
+            el_ = time.time() - t_p
+            el_r = time.time() - wall0
+            if tot_b > 0 and el_r + cost > tot_b:
+                out.append(f"   pegs: {what} not started: {el_r:.0f} s of the {tot_b:.0f} s total (wall) used, it takes ~{cost:.0f} s")
+                return True
+            if budget_ > 0 and el_ + cost > budget_:
+                out.append(f"   pegs: {what} not started: {el_:.0f} s of the {budget_:.0f} s budget used, it takes ~{cost:.0f} s")
+                return True
+            return False
+        if budget_ > 0:
+            out.append(f"PEG BUDGET: {budget_:.0f} s")
+            PEG_DEADLINE[0] = t_p + budget_
+        out.append(f"PEG MOTION CLOCK: {'uniform + arc length (shorter)' if kit.peg_clock else 'uniform waypoint clock (old)'}")
         bin_identify()
         if not peg_look():
             return
         done_ = []
-        empty_ = lambda: [m.rsplit("_", 1)[0] for m in in_bin if m.rsplit("_", 1)[0] + "_peg" not in done_]   # noqa: E731
+        empty_ = lambda: [m.rsplit("_", 1)[0] for m in in_bin if m.rsplit("_", 1)[0] + "_peg" not in done_ and m.rsplit("_", 1)[0] not in BAD_SOCKET]   # noqa: E731
         for pass_ in range(2):                                         # a second go if sockets are still empty and the first one got somewhere (a neighbour moved away)
             for update in head_checkpoint():
                 if update['name'].endswith('_peg'):
                     z = update['T'][2,2]
                     PEG_REST[update['name']] = 'up' if z>.9 else 'down' if z<-.9 else 'side'
             if pass_ == 1:
-                if not empty_():
+                if not empty_() or over_budget(float(job.get("peg_pass2_cost", 10)), "second pass"):
                     break
                 out.append(f"   pegs: second pass for {empty_()}")
                 kit.obstacles([])
                 q, _ = kit.go(q, {k: RB.WORK[k] for k in HOME_KEYS}, {**kit.opened("left"), **kit.opened("right")})
-                if not peg_look():
-                    break
+                if not peg_look():                                         # the wrist cannot look: the head's running estimates (and rests) are used
+                    out.append("   pegs: no wrist look; the head camera's running estimates used")
             T_box = np.eye(4)
             T_box[2, 3] = 0.0255
-            tip_now_ = pass_ == 1 or not any(PEG_REST.get(m) == "down" for m in EST if m.endswith("_peg"))   # side pegs tipped once the others are in (a crowded table: tipping knocks them about)
+            tip_now_ = pass_ == 1 or (str(job.get("peg_tip_last", "1")) == "0" and not any(PEG_REST.get(m) == "down" for m in EST if m.endswith("_peg")))   # side pegs (the slowest: ~60 s) tipped after the pin-down and pin-up ones
             tip_tries_ = {}
             while tip_now_:                                                # one at a time, each looked at again before the next (it rolls, it knocks others)
                 side_ = [n for n in EST if n.endswith("_peg") and PEG_REST.get(n) == "side" and n not in PEG_UNKNOWN
@@ -3155,6 +4157,8 @@ def _run(bench, job, resources):
                 if not side_:
                     break
                 n = side_[0]
+                if over_budget(60, f"tipping {n}"):
+                    break
                 tip_tries_[n] = tip_tries_.get(n, 0) + 1
                 if tip_tries_[n] == 2:
                     out.append(f"   {n}: still on its side: tipped again, further")
@@ -3165,14 +4169,26 @@ def _run(bench, job, resources):
                 known_ = {m for m in EST if m.endswith("_peg") and m not in PEG_UNKNOWN}   # where it lies now (and how) measured again, not taken from the hand
                 peg_look()
                 PEG_UNKNOWN.difference_update(known_ & set(EST))
-            ups = [n for n in EST if n.endswith("_peg") and PEG_REST.get(n) == "up" and n not in PEG_UNKNOWN and n.rsplit("_", 1)[0] in empty_()]
+            ups = sorted([n for n in EST if n.endswith("_peg") and PEG_REST.get(n) == "up" and n not in PEG_UNKNOWN and n.rsplit("_", 1)[0] in empty_()],
+                         key=lambda n_: SHAPE_EASE.get(n_.rsplit("_", 1)[0], 1))   # square / round first
             downs = [n for n in EST if n.endswith("_peg") and PEG_REST.get(n) == "down"]
             out.append(f"   pegs: pin up, shape seen, socket in the bin (handover): {ups}; pin down (shape read from below after the pick): {len(downs)}")
+            downs_useful_ = [d_n for d_n in downs if PEG_PRIOR.get(d_n) is not None
+                             and float(sum(PEG_PRIOR[d_n][shape_mod.SHAPES.index(sh_e)] for sh_e in empty_())) >= 0.5]
+            if pass_ == 0 and ups and downs_useful_ and str(job.get("peg_downs_first", "1")) != "0":   # pin-down pegs go straight in (no handover): those first
+                out.append(f"   pegs: pin-down pegs with an empty socket first {downs_useful_}; handovers {ups} after them")
+                ups = []
             for n in ups:                                                  # 1. known shapes first
+                if over_budget(float(job.get("peg_ho_cost", 22)), f"handover of {n}"):
+                    break
                 sh = n.rsplit("_", 1)[0]
                 A = "left" if EST[f"{sh}_socket"][1, 3] < 0 else "right"   # the taker (B) is the hand on its socket's side; the giver picks it (else the other way)
                 T_up0_ = EST[n].copy()
                 r = pick_peg_top(A, n)
+                if r is None and n not in HOLD and budget_ > 0 and str(job.get("peg_swap_handover", "0")) == "0":
+                    out.append(f"   {n}: the {A} hand does not pick it; handed the other way the taker would be on the far side of its socket "
+                               f"(it then did not reach it): not tried in the time budget")
+                    continue
                 if r is None and n not in HOLD:                            # out of this hand's reach: the other hand picks it (and hands it over the other way)
                     A = "left" if A == "right" else "right"
                     q, _ = kit.go(q, {k: RB.WORK[k] for k in HOME_KEYS}, {**kit.opened("left"), **kit.opened("right")})
@@ -3190,7 +4206,12 @@ def _run(bench, job, resources):
                 B = "right" if A == "left" else "left"
                 w_b, held_b, lead = hb
                 pa_, pb_ = lead.get(A) or [], lead.get(B) or []
-                if pa_ or pb_:                                             # A backs off, B turns the pin down (overlapped, as for the sockets)
+                if (pa_ or pb_) and str(job.get("peg_ho_sequential", "1")) != "0":   # A backs off, then B turns the pin down: two one-arm moves on their own
+                    if pa_:                                                # clocks (the overlapped pair played at ~0.2x of the caps: ~6 s)
+                        q = kit.move(q, {A: pa_}, {**kit.opened(A), **kit.closed(B, w_b)}, {B: (held_b @ T_box, (0.072, 0.054, 0.051))}, 0.3)
+                    if pb_:
+                        q = kit.move(q, {B: pb_}, {**kit.opened(A), **kit.closed(B, w_b)}, {B: (held_b @ T_box, (0.072, 0.054, 0.051))}, 0.3)
+                elif pa_ or pb_:                                           # A backs off, B turns the pin down (overlapped, as for the sockets)
                     m_ = len(pa_) // 3
                     n_ = max(len(pa_), m_ + len(pb_), 1)
                     segs = {}
@@ -3200,7 +4221,9 @@ def _run(bench, job, resources):
                         segs[B] = [dict(q)] * m_ + pb_ + [pb_[-1]] * (n_ - m_ - len(pb_))
                     q = kit.move(q, segs, {**kit.opened(A), **kit.closed(B, w_b)}, {B: (held_b @ T_box, (0.072, 0.054, 0.051))}, 0.6)
                 q, _ = kit.go(q, {k: RB.WORK[k] for k in kit.ARM[A]}, kit.opened(A))
-                if sh in ("keyed", "d_flat") or n in TIP_AT:              # the key / flat side matters, or it was tipped over (its name carried by where it fell):
+                sure_up_ = (n not in TIP_AT and PEG_PRIOR.get(n) is not None and str(job.get("peg_ho_show", "0")) == "0"
+                            and float(PEG_PRIOR[n][shape_mod.SHAPES.index(sh)]) >= 0.95)   # seen pin up by the wrist, CNN sure: shape and key side known, no show pose (~6 s)
+                if (sh in ("keyed", "d_flat") or n in TIP_AT) and not sure_up_:   # the key / flat side matters, or it was tipped over (its name carried by where it fell):
                     HOLD[n] = (B, held_b)                                  # shown to the head first (B holds it pin down, pin along its tool: the held net's view)
                     seen_, p_s = peg_from_head(B, n, show_solve(B, held_b, kit.q_now()), w_b)
                     if seen_ is not None and seen_ != sh and p_s >= 0.9:  # the held view, sure and close up, wins over the name it had
@@ -3239,18 +4262,43 @@ def _run(bench, job, resources):
             kit.obstacles([])
             kit.note = "pegs: both hands home"
             q, _ = kit.go(q, {k: RB.WORK[k] for k in HOME_KEYS}, {**kit.opened("left"), **kit.opened("right")})
+            def use_p(n_):                                                 # CNN probability that this pin-down peg belongs to an empty bin socket
+                pr_ = PEG_PRIOR.get(n_)
+                return 1.0 if pr_ is None else float(sum(pr_[shape_mod.SHAPES.index(sh_e)] for sh_e in empty_()))
+            def ease_(d_n):                                                # shape ease, plus the back (Top) row: the hand stops ~30-50 mm short over it in every run so far
+                if PEG_PRIOR.get(d_n) is None:
+                    return 1
+                sh_e = shape_mod.SHAPES[int(np.argmax(PEG_PRIOR[d_n]))]
+                far_ = f"{sh_e}_socket" in EST and EST[f"{sh_e}_socket"][0, 3] > 0.72
+                return SHAPE_EASE.get(sh_e, 1) + (3 if far_ else 0)
+            downs.sort(key=lambda d_n: (-round(use_p(d_n), 1), ease_(d_n)))
             i_d = -1
-            while i_d + 1 < len(downs):                                    # 2. only while bin sockets are still empty: pick an unknown one, look at it
+            while i_d + 1 < len(downs):                                    # 2. only while bin sockets are still empty: the most likely useful one first, looked at from below before it goes in
                 i_d += 1
+                downs[i_d:] = sorted(downs[i_d:], key=lambda d_n: (-round(use_p(d_n), 1), ease_(d_n)))
                 n = downs[i_d]
-                if not empty_():
+                if not empty_() or over_budget(float(job.get("peg_down_cost", 15)), n):
                     break
+                pr_n = PEG_PRIOR.get(n)
+                if pr_n is not None and (use_p(n) < 0.05 or (pass_ == 0 and use_p(n) < 0.1)):   # the CNN is sure its socket is not waiting: not picked
+                    out.append(f"   {n}: CNN says {shape_mod.SHAPES[int(np.argmax(pr_n))]} ({float(pr_n.max()):.2f}); no empty socket for it -> not picked")
+                    continue
+                guess_ = shape_mod.SHAPES[int(np.argmax(pr_n))] if pr_n is not None else None
+                sh_plan_ = guess_ if guess_ in empty_() and float(pr_n.max()) >= 0.5 else empty_()[0]
+                out.append(f"   {n}: picked next (CNN {guess_} {float(pr_n.max()) if pr_n is not None else 0:.2f}, p(socket waiting) {use_p(n):.2f}); pick planned for the {sh_plan_} socket")
                 T0_ = EST[n].copy()
-                r_ = pick_peg_back(n, empty_()[0], check_insp=True)       # only picked if the inspection poses work from the lift (no pick just to put back)
+                trust_ = (str(job.get("peg_trust_cnn", "1")) != "0" and pr_n is not None and float(pr_n.max()) >= 0.95 and guess_ in empty_())
+                r_ = pick_peg_back(n, sh_plan_, check_insp=not trust_, require_socket=trust_, all_turns=pass_ == 0)   # second pass: one reachable turn is enough (a 50/50 try beats none)
                 if r_ is None:
                     continue
-                s_, p_, pre_ = r_
-                seen_, pb_ = peg_from_head(s_, n, pre_)                    # shown to the head camera; five classes, no candidate list
+                if trust_:                                                 # the fused multi-view CNN is sure: no show pose; the hold is fitted on the head stereo at the hover over the socket
+                    s_, p_ = r_
+                    pre_ = None
+                    seen_, pb_ = guess_, float(pr_n.max())
+                    out.append(f"   {n}: CNN {guess_} {pb_:.2f}: not shown to the head; its place in the hand is fitted over the socket")
+                else:
+                    s_, p_, pre_ = r_
+                    seen_, pb_ = peg_from_head(s_, n, pre_)                # shown to the head camera; five classes, no candidate list
                 if seen_ is None or seen_ not in empty_():                 # not known, or a shape the bin does not hold: never put in, back where it lay
                     why_ = "not recognised" if seen_ is None else f"{seen_}: no empty {seen_} socket in the bin"
                     out.append(f"   {n}: {why_} -> set down on the table (not put in)")
@@ -3263,6 +4311,11 @@ def _run(bench, job, resources):
                     if m_ in EST:
                         EST[n], EST[m_] = EST[m_], EST[n]
                         PEG_REST[n], PEG_REST[m_] = PEG_REST.get(m_), PEG_REST.get(n)
+                        pa_, pb_ = PEG_PRIOR.pop(n, None), PEG_PRIOR.pop(m_, None)
+                        if pb_ is not None:
+                            PEG_PRIOR[n] = pb_
+                        if pa_ is not None:
+                            PEG_PRIOR[m_] = pa_
                         downs[i_d + 1:] = [n if d_n == m_ else d_n for d_n in downs[i_d + 1:]]
                         if m_ in PEG_UNKNOWN:
                             PEG_UNKNOWN.discard(m_)
@@ -3290,6 +4343,7 @@ def _run(bench, job, resources):
             res_.append(f"{m.rsplit('_', 1)[0]} {'SEATED' if ok_m else '-'} (nearest {pg_.rsplit('_', 1)[0]}: {rl_[2, 3] * 1000:.1f} mm up, seated {seat * 1000:.0f}, "
                         f"axis {rl_[2, 2]:+.2f}, off {np.linalg.norm(rl_[:2, 3]) * 1000:.1f} mm)")
         out.append(f"   PEG TRUTH (log only): {', '.join(res_)}; done {done_}; peg phase {time.time() - t_p:.0f} s wall")
+        tick_report('pegs')
 
     slots_all = [tuple(v) for v in skills.SLOTS.values()]
     real = [m for m in kit.PARTS if m.endswith("_socket") and GT(m)[2, 2] > 0.95
@@ -3302,6 +4356,7 @@ def _run(bench, job, resources):
     out.append("   PEGS (truth, log only): " + ", ".join(f"{m.rsplit('_', 1)[0]} pin {'up' if GT(m)[2, 2] > 0.9 else 'DOWN' if GT(m)[2, 2] < -0.9 else 'side'} at {np.round(GT(m)[:2, 3], 3)}"
                                                 for m in kit.PARTS if m.endswith("_peg")))
     out.append("   " + kit.wait_report())
+    tick_report('sockets')
     out.append(f"SOCKETS IN BIN {len(in_bin)}/{GOAL}: {in_bin}; robot time {(bench.ticks - t0) / 120:.1f} s, wall {time.time() - wall0:.0f} s; "
                f"blocked {len(kit.blocked)}, cuRobo {len(kit.cu_ms)} paths")
     kit.note = f"sockets in the bin: {len(in_bin)}"
@@ -3319,7 +4374,10 @@ def _run(bench, job, resources):
         kit.head_gaze.close()
         out.append('HEAD GAZE finished: '+json.dumps(kit.head_gaze.status))
         kit.head_gaze=None
-    if int(job.get("pegs", 1)) and (len(in_bin) >= GOAL or side_only_finish) and not halted:
+    partial_ = bool(in_bin) and str(job.get("peg_partial", "1")) != "0"  # the socket phase ran out of options short of the goal: pegs for the sockets that are in
+    if int(job.get("pegs", 1)) and (len(in_bin) >= GOAL or side_only_finish or partial_) and not halted:
+        if len(in_bin) < GOAL and not side_only_finish:
+            out.append(f"SOCKET PHASE -> PEGS: {len(in_bin)}/{GOAL} sockets in the bin, no socket option left; pegs for those")
         peg_phase()
     out.append(f"TOTAL (sockets + pegs): robot time {(bench.ticks - t0) / 120:.1f} s, wall {time.time() - wall0:.0f} s")
     return "\n".join(out)

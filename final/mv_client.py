@@ -183,3 +183,20 @@ def rename(mapping):
 def hud(held):
     HELD[:]=[ALIASES[n] for n in held if n in ALIASES]
     return {**LATEST,'held':list(HELD)}
+
+
+def predict_poses(rgb,K,T_camera,named_poses,cam):
+    """Single-frame CNN probabilities for parts at known poses (no track fusion, nothing fed back)."""
+    items=[]
+    for name,T in named_poses:
+        role=name.rsplit('_',1)[1]
+        items.append({'role':role,'centre':(T[:3,:3] @ CENTRE[role]+T[:3,3]).tolist()})
+    c=connect()
+    c.send_bytes(json.dumps({'op':'mv_predict','h':rgb.shape[0],'w':rgb.shape[1],
+        'K':np.asarray(K).tolist(),'T_camera':np.asarray(T_camera).tolist(),
+        'items':items,'cam':cam}).encode())
+    c.send_bytes(np.ascontiguousarray(rgb,np.uint8).tobytes())
+    result=json.loads(c.recv_bytes())
+    if 'error' in result:
+        raise RuntimeError(result['error'])
+    return result['rows']

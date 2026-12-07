@@ -29,7 +29,7 @@ class RelayPriorityTests(unittest.TestCase):
                 'free_of':lambda side,width=None:[(.675,-.042)] if width is None else [],
                 'grasp_plan':lambda *a,**k:('x',.084,np.eye(4),np.eye(4),{},0),
                 'grasp':SimpleNamespace(WIDTH={'socket':{'x':.084,'y':.066}}),
-                'RB':SimpleNamespace(WORK={}), 'pick':pick}
+                'RB':SimpleNamespace(WORK={}), 'pick':pick, 'allowed':lambda n:True}
             exec(compile(ast.Module(body=[wrapper],type_ignores=[]),'<real relay selection>','exec'),ns)
             if alternative:
                 ns['choose']();self.assertEqual(calls,[])
@@ -48,7 +48,7 @@ class RelayPriorityTests(unittest.TestCase):
             'tried':set(),'retries':SimpleNamespace(blocked=set()),'halted':False,
             'GOAL':5,'flips':0,'relay_pending':{'dual_socket'},'defer_relays':True,'out':[],
             'kit':SimpleNamespace(true_T=lambda n:n),'rest_of':lambda n:'side' if n=='d_flat_socket' else 'down',
-            'refresh_sockets':lambda:None,'flip_drop':lambda n:False}
+            'refresh_sockets':lambda:None,'flip_drop':lambda n:False,'allowed':lambda n:True}
         exec(compile(ast.Module(body=[wrapper],type_ignores=[]),'<real turnover fallback>','exec'),ns)
         ns['advance']()
         self.assertFalse(ns['defer_relays']);self.assertEqual(ns['relay_pending'],set())
