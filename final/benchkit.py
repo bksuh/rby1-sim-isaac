@@ -287,6 +287,8 @@ class Kit:
     def motion_limits(self, held=None):
         if self.precision_sides:
             return profile.INSERT_V, profile.INSERT_A
+        if getattr(self, 'socket_slow', False):                       # a socket on its wide pair: the loaded caps (it slid out at the socket-phase caps)
+            return profile.LOAD_V, profile.LOAD_A
         if getattr(self,'socket_phase',False) or getattr(self,'_handover_normal_speed',False):
             return profile.ARM_V, profile.ARM_A
         if held or self.loaded_sides():

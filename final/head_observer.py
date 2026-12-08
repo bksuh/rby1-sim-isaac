@@ -30,6 +30,9 @@ class Config:
     # Evidence can span a full three-camera cycle; the newest pose must still
     # pass max_age at consumption. This does not extend result freshness.
     confirmation_age: float = 15.0
+    # A peg's rest (pin up / down / on its side) is read by the wrist straight down; the head's slanted view
+    # turned a pin-up d_flat onto its side (20 mm / 89 deg) and the pick closed on nothing: never from the head.
+    peg_rest_angle: float = 45.0
 
 
 LIVE_CONFIG = Config(interval=0., confirmations=1, position=0., angle=0.)
@@ -185,6 +188,9 @@ class Gate:
                     if distance(estimates[name],equivalent,role)[1] < distance(estimates[name],T,role)[1]:
                         T = equivalent
                 delta, angle = distance(estimates[name], T, role)
+                if role=='peg' and angle >= c.peg_rest_angle:
+                    detail.update(state='peg_rest_change_rejected',delta_mm=delta*1000,angle_deg=angle)
+                    continue
                 if role=='socket' and not supports_pose_change(estimates[name],T,quality):
                     detail.update(state='uncertain_pose_change',delta_mm=delta*1000,angle_deg=angle,
                                   shape_confidence=quality.get('axis_trace',{}).get('fp',{}).get('shape_confidence'))

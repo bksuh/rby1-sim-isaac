@@ -143,11 +143,35 @@ def render_seed(folder, geometry, rate=2., fps=15, duration=None, window_id=None
     print(f"SEED {result['seed']}: video ready, original wall {result['wall_s']:.1f}s",flush=True)
 
 
+def peg_card(i, r, fps, duration, font, limit=None):
+    """One tile: the run as recorded, then (at 120 s of the run's clock, or the end if sooner) a card with the pegs seated within 120 s."""
+    pegs=r['pegs'];seed=r['seed'];off=r.get('clock_offset_s',0.0)
+    limit=limit or pegs.get('limit_s',300.0)
+    t=min(r['wall_s'],off+limit)
+    n=pegs.get('within_limit',pegs['within_120']);goal=pegs.get('socket_goal') or 3
+    mins=f"{limit/60:g} minute{'s' if limit!=60 else ''}"
+    colour='0x39dc83' if n>=goal else '0xffbd59' if n>=1 else '0xff7777'
+    times=[f"{k.replace('_',' ')} {v:.0f}s" for k,v in sorted(pegs['times'].items(),key=lambda kv:kv[1])]
+    line1=('pegs at '+', '.join(times)) if times else 'no peg seated'
+    line2=f"sockets {pegs.get('sockets')}/{goal} at {pegs.get('socket_wall') or 0:.0f}s"
+    clock=f"drawtext=fontfile={font}:text='%{{eif\\:max(0\\,t-{off:.2f})\\:d}} s':fontsize=30:fontcolor=white:x=w-tw-12:y=10:enable='lt(t,{t})'"
+    return (f'[{i}:v]fps={fps},setpts=PTS-STARTPTS,tpad=stop_mode=clone:stop_duration={duration},'
+            f'drawbox=x=0:y=0:w=220:h=48:color=black@0.7:t=fill,'
+            f"drawtext=fontfile={font}:text='SEED {seed}':fontsize=32:fontcolor=white:x=12:y=7,"
+            f'drawbox=x=iw-130:y=0:w=130:h=48:color=black@0.7:t=fill:enable=\'lt(t,{t})\','+clock+','
+            f'drawbox=x=0:y=0:w=iw:h=ih:color=0x111923:t=fill:enable=\'gte(t,{t})\','
+            f"drawtext=fontfile={font}:text='SEED {seed}':fontsize=46:fontcolor=white:x=(w-tw)/2:y=70:enable='gte(t,{t})',"
+            f"drawtext=fontfile={font}:text='{n} / {goal}':fontsize=120:fontcolor={colour}:x=(w-tw)/2:y=150:enable='gte(t,{t})',"
+            f"drawtext=fontfile={font}:text='pegs in {mins}':fontsize=40:fontcolor=white:x=(w-tw)/2:y=300:enable='gte(t,{t})',"
+            f"drawtext=fontfile={font}:text='{line1}':fontsize=28:fontcolor=white:x=(w-tw)/2:y=380:enable='gte(t,{t})',"
+            f"drawtext=fontfile={font}:text='{line2}':fontsize=28:fontcolor=0xbbbbbb:x=(w-tw)/2:y=430:enable='gte(t,{t})'[s{i}]")
+
+
 def grid(out, fps=15):
     folders=sorted(p.parent for p in out.glob('seed_*/result.json'))
     if len(folders)!=12:raise RuntimeError('The grid requires exactly twelve completed recordings')
     results=[json.loads((p/'result.json').read_text()) for p in folders]
-    duration=max(r['wall_s'] for r in results)+5
+    duration=max(min(r['wall_s'],r.get('clock_offset_s',0.0)+r['pegs'].get('limit_s',300.0)) if r.get('pegs') else r['wall_s'] for r in results)+6
     font='/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf'
     command=['ffmpeg','-hide_banner','-loglevel','warning','-nostdin']
     for folder in folders:
@@ -156,6 +180,8 @@ def grid(out, fps=15):
         command+=['-threads','1','-i',str(folder/'video.mp4')]
     filters=[]
     for i,r in enumerate(results):
+        if r.get('pegs'):                                              # sockets + pegs: the count that matters is pegs seated within 120 s of the run's clock
+            filters.append(peg_card(i,r,fps,duration,font));continue
         t=r['wall_s'];count=r['gt']['count'];seed=r['seed']
         first_three=r.get('milestones',{}).get('first_three_s')
         first_three_text=(f'First 3 in {first_three:.1f} seconds' if first_three is not None else

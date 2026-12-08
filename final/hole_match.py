@@ -8,7 +8,7 @@ import kin
 import shape as shape_mod
 
 _PTS = {}
-TOP_Z = {"socket": 0.039, "peg": 0.051}                                 # the plane the outline lies in, part frame: the socket's top face / the pin's end (pin up)
+TOP_Z = {"socket": 0.039, "socket_top": 0.039, "peg": 0.051}                                 # the plane the outline lies in, part frame: the socket's top face / the pin's end (pin up)
 
 
 def pin_outline(sh, z=0.036):
@@ -31,7 +31,13 @@ def outline_points(sh, step=0.001, kind="socket"):
     frame's plane TOP_Z[kind]."""
     if (sh, kind) not in _PTS:
         pts = []
-        for a, b in (shape_mod.opening(sh) if kind == "socket" else pin_outline(sh)):
+        if kind == "socket_top":                                       # the top face's 84 x 66 outline too (known size): it pins the centre where the opening alone is weak
+            hx, hy = 0.042, 0.033
+            for a, b in (((-hx, -hy), (hx, -hy)), ((hx, -hy), (hx, hy)), ((hx, hy), (-hx, hy)), ((-hx, hy), (-hx, -hy))):
+                a, b = np.array(a), np.array(b)
+                k = max(1, int(np.linalg.norm(b - a) / step))
+                pts.append(a + (b - a) * np.linspace(0.0, 1.0, k, endpoint=False)[:, None])
+        for a, b in (shape_mod.opening(sh) if kind in ("socket", "socket_top") else pin_outline(sh)):
             k = max(1, int(np.linalg.norm(b - a) / step))
             pts.append(a[:2] + (b[:2] - a[:2]) * np.linspace(0.0, 1.0, k, endpoint=False)[:, None])
         _PTS[(sh, kind)] = np.vstack(pts) if pts else np.zeros((0, 2))

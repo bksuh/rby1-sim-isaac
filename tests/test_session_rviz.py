@@ -33,7 +33,7 @@ class RVizSession(unittest.TestCase):
         self.assertEqual(Path(cmd[2]).name,'encoder_job.py')
         self.assertIn('noise=1',cmd);self.assertIn('calibration=1',cmd)
         self.assertIn('pegs=1',cmd)
-        self.assertIn('box=4',cmd);self.assertIn('side=2',cmd)
+        self.assertIn('box=0',cmd);self.assertIn('side=0',cmd)
         self.assertIn('cam=0',cmd)
         self.assertIn('socket_axis=cnn',cmd)
         self.assertIn('head_gaze=1',cmd)

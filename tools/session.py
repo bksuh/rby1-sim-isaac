@@ -149,12 +149,12 @@ def main():
     ap.add_argument('--calibration', choices=('on','off'), help='run: ArUco calibration + reuse RGB for CNN (default: on with noise, off without noise)')
     ap.add_argument('--scan-only', action='store_true', help='run: calibration and perception only; no assembly')
     ap.add_argument('--pegs', action=argparse.BooleanOptionalAction, default=True, help='Run peg insertion after sockets (default: on)')
-    ap.add_argument('--box', type=int, choices=range(6), default=4, help='Switch to pegs after this many sockets are in the bin; 0 targets all 5 (default: 4)')
-    ap.add_argument('--side', type=int, choices=range(6), default=2, help='Skip remaining sockets if all are side-lying and their count is <= N; 0 disables skipping (default: 2)')
+    ap.add_argument('--box', type=int, choices=range(6), default=0, help='Switch to pegs after this many sockets are in the bin; 0 targets all 5 (default: 0)')
+    ap.add_argument('--side', type=int, choices=range(6), default=0, help='Skip remaining sockets if all are side-lying and their count is <= N; 0 disables skipping (default: 0)')
     ap.add_argument('--cam', action='store_true', help='run: enable RViz head/wrist camera previews (default: off; perception capture remains enabled)')
     ap.add_argument('--socket-axis', choices=('cnn','depth'), default='cnn', help='Socket opening direction: CNN evidence (default), or legacy depth/darkness rules for comparison')
     ap.add_argument('--peg-budget', type=float, default=0., help='run: peg-phase wall seconds; tasks that would not fit are not started (default: 0 = no limit)')
-    ap.add_argument('--total-budget', type=float, default=0., help='run: wall seconds for sockets + pegs; peg tasks that would end past it are not started (default: 0 = no limit)')
+    ap.add_argument('--total-budget', type=float, default=300., help='run: wall seconds for sockets + pegs; peg tasks that would end past it are not started (default: 300 = the 5-minute limit; 0 = no limit)')
     ap.add_argument('--head-fs-iters', type=int, choices=(8,16,32), default=8, help='Socket head FoundationStereo iterations; wrist and peg phases keep 32 (default: 8)')
     ap.add_argument('--head-gaze', action=argparse.BooleanOptionalAction, default=True, help='Track remaining table sockets with the head during the socket phase (default: on)')
     args = ap.parse_args()
@@ -205,13 +205,13 @@ def job_command(args):
         calibration = args.calibration or args.noise
         for key,value in (('noise',int(args.noise=='on')),('calibration',int(calibration=='on')),('scan_only',int(args.scan_only)),('pegs',int(getattr(args,'pegs',True)))):
             cmd.extend(['--arg',f'{key}={value}'])
-        for key,default in (('box',4),('side',2)):
+        for key,default in (('box',0),('side',0)):
             cmd.extend(['--arg',f'{key}={getattr(args,key,default)}'])
         cmd.extend(['--arg',f'cam={int(getattr(args,"cam",False))}'])
         cmd.extend(['--arg',f'socket_axis={getattr(args,"socket_axis","cnn")}'])
         cmd.extend(['--arg',f'head_fs_iters={getattr(args,"head_fs_iters",8)}'])
         cmd.extend(['--arg',f'peg_budget={getattr(args,"peg_budget",0.)}'])
-        cmd.extend(['--arg',f'total_budget={getattr(args,"total_budget",0.)}'])
+        cmd.extend(['--arg',f'total_budget={getattr(args,"total_budget",300.)}'])
         cmd.extend(['--arg',f'head_gaze={int(getattr(args,"head_gaze",True))}'])
     return cmd
 

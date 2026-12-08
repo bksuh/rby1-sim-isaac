@@ -96,7 +96,7 @@ venv 만드는 법과 `runtime/course` 준비(`tools/prepare_local.py`)는
 # 시뮬레이터 + RViz 켜기 (준비될 때까지 약 15초 대기)
 python3 tools/session.py start && until [ -f runs/live/ready.json ]; do sleep 2; done
 
-# 전체 과제: 소켓 4개를 넣으면 페그로 넘어감 (기본값 --box 4 --side 2)
+# 전체 과제 (기본값 --box 0 --side 0 --total-budget 300: 소켓 5개 모두, 5분 안에 페그)
 python3 tools/session.py run --seed 9
 
 # 14차 측정과 같은 조건: 소켓 5개만

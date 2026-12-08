@@ -104,15 +104,35 @@ def result_for(job_id, final_state):
             'gt':evaluate_parts(final_state),
             'wait_s':float(waits[-1][0]) if waits else None,
             'wait_breakdown':waits[-1][1] if waits else None,
-            'trial':str(trial),'loaded_code':json.loads(audit.read_text()) if audit.exists() else None}
+            'trial':str(trial),'loaded_code':json.loads(audit.read_text()) if audit.exists() else None,
+            'pegs':peg_result(log),
+            'clock_offset_s':next((e['time']-start for e in events if e['message'].startswith('PHASE calibration')),0.0)}
 
 
-def capture(seed, out):
+def peg_result(log):
+    """Pegs the final truth check found seated, each with the wall time (from the run's clock) its insertion finished."""
+    truth=[l for l in log.splitlines() if 'PEG TRUTH' in l]
+    if not truth and 'SOCKETS IN BIN' not in log:return None
+    seated=set(re.findall(r'(\w+) SEATED',truth[-1])) if truth else set()   # no peg phase (the socket phase stopped): none
+    times={}
+    for name,wall in re.findall(r'PEG IN (\w+)_peg at [\d.]+ s robot, ([\d.]+) s wall',log):
+        times.setdefault(name,float(wall))
+    sockets=re.findall(r'SOCKETS IN BIN (\d+)/(\d+): .*robot time [\d.]+ s, wall (\d+) s',log)
+    seated_t=sorted((t,n) for n,t in times.items() if n in seated)
+    return {'seated':sorted(seated),'times':{n:t for t,n in seated_t},
+            'within_120':sum(1 for t,_ in seated_t if t<=120),
+            'limit_s':float(os.environ.get('RT758_PEG_LIMIT','300')),
+            'within_limit':sum(1 for t,_ in seated_t if t<=float(os.environ.get('RT758_PEG_LIMIT','300'))),
+            'sockets':int(sockets[-1][0]) if sockets else None,'socket_goal':int(sockets[-1][1]) if sockets else None,
+            'socket_wall':float(sockets[-1][2]) if sockets else None}
+
+
+def capture(seed, out, run_args=('--box','0','--side','0','--no-pegs')):
     out.mkdir()
     recorder=None;client=None;job_id=None
     start=time.time()
     settings={'seed':seed,'started':start,'command':[sys.executable,'tools/session.py','run',
-               '--seed',str(seed),'--box','0','--side','0','--no-pegs']}
+               '--seed',str(seed),*run_args]}
     atomic_json(out/'capture.json',settings)
     try:
         with (out/'rosbag.log').open('w') as baglog, (out/'command.log').open('w') as runlog:
@@ -201,11 +221,11 @@ def capture_suite(args):
         if list((LIVE/'jobs').glob('*.json')) or list((LIVE/'jobs').glob('*.running')):
             raise RuntimeError('Another job is pending/running; refusing concurrent benchmark')
         print(f'SEED {seed}: starting ROS-only recording',flush=True)
-        capture(seed,seed_dir)
+        capture(seed,seed_dir,tuple(args.run_args.split()) if args.run_args else ('--box','0','--side','0','--no-pegs'))
         results=[json.loads(p.read_text()) for p in sorted(out.glob('seed_*/result.json'))]
         atomic_json(out/'results.json',results)
         # Let the desktop and publishers settle between runs; not counted in job time.
-        for _ in range(10):
+        for _ in range(int(args.gap*2)):
             if STOP:break
             time.sleep(.5)
     print('CAPTURE SUITE FINISHED '+str(out),flush=True)
@@ -218,6 +238,8 @@ def main():
     cap.add_argument('--seeds',nargs='+',type=int,default=list(range(12)))
     cap.add_argument('--out',required=True)
     cap.add_argument('--warmup',action='store_true',help='Warm restarted models with a scan-only job before timed runs')
+    cap.add_argument('--gap',type=float,default=5.,help='seconds to wait between seeds (default 5)')
+    cap.add_argument('--run-args',default='',help="session.py run arguments after --seed (default: '--box 0 --side 0 --no-pegs')")
     args=parser.parse_args()
     def request_stop(signum,frame):
         global STOP
